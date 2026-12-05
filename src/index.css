@@ -1,21 +1,230 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* ============================================================================
+ * KHATA PRO DESIGN SYSTEM — CENTRALIZED CSS VARIABLE TOKENS
+ * Shared visual language across Web & Android:
+ *   1. Navy & Platinum (Default) — Light & Dark
+ *   2. Midnight Emerald (Alternative) — Light & Dark
+ * ============================================================================ */
+
+:root,
+html[data-palette="navy-platinum"] {
+  --font-display: 'Manrope', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Navy & Platinum — Light Mode */
+  --bg-canvas: #F5F7FA;
+  --bg-surface: #FFFFFF;
+  --bg-elevated: #EDF2F7;
+  --bg-hover: #F1F5F9;
+  --bg-input: #FFFFFF;
+  --bg-input-readonly: #EDF2F7;
+  --bg-overlay: rgba(16, 26, 41, 0.48);
+
+  --color-primary: #142B46;
+  --color-primary-hover: #0F2136;
+  --color-on-primary: #FFFFFF;
+  --color-primary-soft: rgba(20, 43, 70, 0.08);
+  --color-primary-soft-hover: rgba(20, 43, 70, 0.13);
+  --color-primary-ink: #142B46;
+  --color-primary-ink-hover: #416A91;
+
+  --color-secondary: #416A91;
+  --color-accent: #AAB7C5;
+  --color-accent-soft: rgba(170, 183, 197, 0.22);
+  --color-accent-border: rgba(65, 106, 145, 0.32);
+  --color-accent-ink: #416A91;
+
+  --text-primary: #192638;
+  --text-strong: #243449;
+  --text-secondary: #718096;
+  --text-muted: #8A99AD;
+
+  --border-subtle: #E2E8F0;
+  --border-muted: #EDF2F7;
+  --border-strong: #CBD5E1;
+
+  --color-success: #16865D;
+  --color-success-soft: rgba(22, 134, 93, 0.10);
+  --color-success-border: rgba(22, 134, 93, 0.28);
+
+  --color-danger: #D45B5B;
+  --color-danger-hover: #B94848;
+  --color-danger-soft: rgba(212, 91, 91, 0.10);
+  --color-danger-border: rgba(212, 91, 91, 0.30);
+
+  --invoice-brand: #142B46;
+  --shadow-card: 0 1px 2px rgba(20, 43, 70, 0.04), 0 1px 1px rgba(20, 43, 70, 0.02);
+  --shadow-modal: 0 20px 44px -12px rgba(16, 26, 41, 0.28);
+
+  color-scheme: light;
+}
+
+html[data-palette="navy-platinum"].dark {
+  /* Navy & Platinum — Dark Mode */
+  --bg-canvas: #101A29;
+  --bg-surface: #192638;
+  --bg-elevated: #223248;
+  --bg-hover: #25364E;
+  --bg-input: #142031;
+  --bg-input-readonly: #223248;
+  --bg-overlay: rgba(8, 13, 22, 0.76);
+
+  --color-primary: #54799F;
+  --color-primary-hover: #46698D;
+  --color-on-primary: #FFFFFF;
+  --color-primary-soft: rgba(84, 121, 159, 0.20);
+  --color-primary-soft-hover: rgba(84, 121, 159, 0.28);
+  --color-primary-ink: #8CA9C5;
+  --color-primary-ink-hover: #C5CED8;
+
+  --color-secondary: #8CA9C5;
+  --color-accent: #C5CED8;
+  --color-accent-soft: rgba(197, 206, 216, 0.14);
+  --color-accent-border: rgba(140, 169, 197, 0.35);
+  --color-accent-ink: #C5CED8;
+
+  --text-primary: #F1F5F9;
+  --text-strong: #E2E8F0;
+  --text-secondary: #AAB7C5;
+  --text-muted: #7F93AA;
+
+  --border-subtle: #304156;
+  --border-muted: #243347;
+  --border-strong: #3E536D;
+
+  --color-success: #40C995;
+  --color-success-soft: rgba(64, 201, 149, 0.14);
+  --color-success-border: rgba(64, 201, 149, 0.34);
+
+  --color-danger: #F07878;
+  --color-danger-hover: #D96262;
+  --color-danger-soft: rgba(240, 120, 120, 0.14);
+  --color-danger-border: rgba(240, 120, 120, 0.35);
+
+  --invoice-brand: #142B46;
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.24);
+  --shadow-modal: 0 24px 52px -12px rgba(0, 0, 0, 0.62);
+
+  color-scheme: dark;
+}
+
+html[data-palette="midnight-emerald"] {
+  /* Midnight Emerald — Light Mode */
+  --bg-canvas: #F7F8F5;
+  --bg-surface: #FFFFFF;
+  --bg-elevated: #EFF3F0;
+  --bg-hover: #F2F5F2;
+  --bg-input: #FFFFFF;
+  --bg-input-readonly: #EFF3F0;
+  --bg-overlay: rgba(16, 23, 20, 0.48);
+
+  --color-primary: #087F5B;
+  --color-primary-hover: #06684A;
+  --color-on-primary: #FFFFFF;
+  --color-primary-soft: rgba(8, 127, 91, 0.10);
+  --color-primary-soft-hover: rgba(8, 127, 91, 0.15);
+  --color-primary-ink: #087F5B;
+  --color-primary-ink-hover: #06684A;
+
+  --color-secondary: #A8C5B5;
+  --color-accent: #C6A66B;
+  --color-accent-soft: rgba(198, 166, 107, 0.14);
+  --color-accent-border: rgba(198, 166, 107, 0.38);
+  --color-accent-ink: #8E6E33;
+
+  --text-primary: #202A26;
+  --text-strong: #2C3934;
+  --text-secondary: #77827C;
+  --text-muted: #8E9993;
+
+  --border-subtle: #E6EBE7;
+  --border-muted: #EEF2EF;
+  --border-strong: #CFD8D2;
+
+  --color-success: #16865D;
+  --color-success-soft: rgba(22, 134, 93, 0.10);
+  --color-success-border: rgba(22, 134, 93, 0.28);
+
+  --color-danger: #D45B5B;
+  --color-danger-hover: #B94848;
+  --color-danger-soft: rgba(212, 91, 91, 0.10);
+  --color-danger-border: rgba(212, 91, 91, 0.30);
+
+  --invoice-brand: #087F5B;
+  --shadow-card: 0 1px 2px rgba(32, 42, 38, 0.04), 0 1px 1px rgba(32, 42, 38, 0.02);
+  --shadow-modal: 0 20px 44px -12px rgba(16, 23, 20, 0.28);
+
+  color-scheme: light;
+}
+
+html[data-palette="midnight-emerald"].dark {
+  /* Midnight Emerald — Dark Mode */
+  --bg-canvas: #101714;
+  --bg-surface: #18231E;
+  --bg-elevated: #202C26;
+  --bg-hover: #24332C;
+  --bg-input: #131C18;
+  --bg-input-readonly: #202C26;
+  --bg-overlay: rgba(7, 11, 9, 0.78);
+
+  --color-primary: #25A879;
+  --color-primary-hover: #1E9268;
+  --color-on-primary: #0B1511;
+  --color-primary-soft: rgba(37, 168, 121, 0.16);
+  --color-primary-soft-hover: rgba(37, 168, 121, 0.24);
+  --color-primary-ink: #40C995;
+  --color-primary-ink-hover: #83B6A0;
+
+  --color-secondary: #83B6A0;
+  --color-accent: #D5B779;
+  --color-accent-soft: rgba(213, 183, 121, 0.14);
+  --color-accent-border: rgba(213, 183, 121, 0.34);
+  --color-accent-ink: #D5B779;
+
+  --text-primary: #EDF3EF;
+  --text-strong: #DCE6E0;
+  --text-secondary: #9BAAA1;
+  --text-muted: #76887D;
+
+  --border-subtle: #2C3932;
+  --border-muted: #222F28;
+  --border-strong: #394A41;
+
+  --color-success: #40C995;
+  --color-success-soft: rgba(64, 201, 149, 0.14);
+  --color-success-border: rgba(64, 201, 149, 0.34);
+
+  --color-danger: #F07878;
+  --color-danger-hover: #D96262;
+  --color-danger-soft: rgba(240, 120, 120, 0.14);
+  --color-danger-border: rgba(240, 120, 120, 0.35);
+
+  --invoice-brand: #087F5B;
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --shadow-modal: 0 24px 52px -12px rgba(0, 0, 0, 0.65);
+
+  color-scheme: dark;
+}
+
+/* ============================================================================
+ * BASE TYPOGRAPHY & GLOBAL DEFAULTS
+ * ============================================================================ */
 
 @layer base {
-  :root {
-    --font-display: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-    --font-sans: 'Public Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-    --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  }
-
   body {
     font-family: var(--font-sans);
-    background-color: #f8fafc;
-    color: #0f172a;
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    transition: background-color 180ms ease, color 180ms ease;
   }
 
   h1, h2, h3, h4 {
     font-family: var(--font-display);
     text-wrap: balance;
+    letter-spacing: -0.015em;
   }
 }
 
@@ -32,9 +241,297 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* ============================================================================
+ * CENTRALIZED SEMANTIC TOKEN APPLICATION
+ * Maps every surface, card, table, form, alert, modal, and button across the
+ * app to the active palette's CSS variables, while keeping printable GST
+ * invoices (.invoice-paper) and QR codes (.qr-paper) crisp white paper.
+ * ============================================================================ */
+
+/* Surfaces & Elevation */
+:not(.invoice-paper):not(.invoice-paper *):not(.qr-paper).bg-slate-50 {
+  background-color: var(--bg-canvas);
+  transition: background-color 180ms ease, border-color 180ms ease;
+}
+
+:not(.invoice-paper):not(.invoice-paper *):not(.qr-paper).bg-white {
+  background-color: var(--bg-surface);
+  transition: background-color 180ms ease, border-color 180ms ease, color 180ms ease;
+}
+
+section .bg-slate-50:not(.invoice-paper):not(.invoice-paper *),
+form .bg-slate-50:not(.invoice-paper):not(.invoice-paper *),
+[role="dialog"] .bg-slate-50:not(.invoice-paper):not(.invoice-paper *),
+:not(.invoice-paper):not(.invoice-paper *).bg-slate-50\/70,
+:not(.invoice-paper):not(.invoice-paper *).bg-slate-100 {
+  background-color: var(--bg-elevated);
+}
+
+:not(.invoice-paper):not(.invoice-paper *).bg-slate-900\/40,
+:not(.invoice-paper):not(.invoice-paper *).bg-slate-900\/50 {
+  background-color: var(--bg-overlay);
+}
+
+/* Subtle refined card & dialog elevation */
+section.rounded-lg.border:not(.invoice-paper),
+div.rounded-lg.border.bg-white:not(.invoice-paper) {
+  box-shadow: var(--shadow-card);
+}
+
+[role="dialog"] > div.rounded-lg {
+  box-shadow: var(--shadow-modal);
+}
+
+/* Form Controls */
+input:not([type="checkbox"]):not([type="radio"]):not(.invoice-paper *),
+select:not(.invoice-paper *),
+textarea:not(.invoice-paper *) {
+  background-color: var(--bg-input);
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+  transition: background-color 160ms ease, border-color 160ms ease, color 160ms ease;
+}
+
+input:not([type="checkbox"]):not([type="radio"]):not(.invoice-paper *):focus,
+select:not(.invoice-paper *):focus,
+textarea:not(.invoice-paper *):focus {
+  border-color: var(--color-primary);
+  outline: none;
+  box-shadow: 0 0 0 2px var(--color-primary-soft);
+}
+
+input[readonly]:not(.invoice-paper *),
+textarea[readonly]:not(.invoice-paper *) {
+  background-color: var(--bg-input-readonly);
+  color: var(--text-secondary);
+}
+
+input::placeholder,
+textarea::placeholder {
+  color: var(--text-muted);
+}
+
+/* Primary Buttons & Brand Fills */
+:not(.invoice-paper):not(.invoice-paper *).bg-teal-700,
+:not(.invoice-paper):not(.invoice-paper *).bg-teal-600 {
+  background-color: var(--color-primary);
+  color: var(--color-on-primary);
+}
+
+:not(.invoice-paper):not(.invoice-paper *).hover\:bg-teal-800:hover,
+:not(.invoice-paper):not(.invoice-paper *).hover\:bg-teal-700:hover {
+  background-color: var(--color-primary-hover);
+}
+
+:not(.invoice-paper):not(.invoice-paper *).bg-teal-50,
+:not(.invoice-paper):not(.invoice-paper *).bg-teal-50\/70,
+:not(.invoice-paper):not(.invoice-paper *).bg-teal-50\/50 {
+  background-color: var(--color-primary-soft);
+}
+
+/* Danger Buttons & Semantic Fills */
+:not(.invoice-paper):not(.invoice-paper *).bg-red-700 {
+  background-color: var(--color-danger);
+  color: #FFFFFF;
+}
+
+:not(.invoice-paper):not(.invoice-paper *).hover\:bg-red-800:hover {
+  background-color: var(--color-danger-hover);
+}
+
+:not(.invoice-paper):not(.invoice-paper *).bg-red-50 {
+  background-color: var(--color-danger-soft);
+}
+
+:not(.invoice-paper):not(.invoice-paper *).bg-emerald-50,
+:not(.invoice-paper):not(.invoice-paper *).bg-emerald-50\/60,
+:not(.invoice-paper):not(.invoice-paper *).bg-emerald-50\/70 {
+  background-color: var(--color-success-soft);
+}
+
+:not(.invoice-paper):not(.invoice-paper *).bg-emerald-600 {
+  background-color: var(--color-success);
+}
+
+:not(.invoice-paper):not(.invoice-paper *).bg-amber-50 {
+  background-color: var(--color-accent-soft);
+}
+
+:not(.invoice-paper):not(.invoice-paper *).bg-amber-500 {
+  background-color: var(--color-accent);
+}
+
+/* Borders & Dividers */
+:not(.invoice-paper):not(.invoice-paper *).border-slate-100 {
+  border-color: var(--border-muted);
+}
+
+:not(.invoice-paper):not(.invoice-paper *).border-slate-200 {
+  border-color: var(--border-subtle);
+}
+
+:not(.invoice-paper):not(.invoice-paper *).border-slate-300 {
+  border-color: var(--border-strong);
+}
+
+:not(.invoice-paper):not(.invoice-paper *).border-teal-700,
+:not(.invoice-paper):not(.invoice-paper *).border-teal-600 {
+  border-color: var(--color-primary);
+}
+
+:not(.invoice-paper):not(.invoice-paper *).hover\:border-teal-600:hover {
+  border-color: var(--color-primary);
+}
+
+:not(.invoice-paper):not(.invoice-paper *).divide-slate-100 > *,
+:not(.invoice-paper):not(.invoice-paper *).divide-slate-200 > * {
+  border-color: var(--border-muted);
+}
+
+:not(.invoice-paper):not(.invoice-paper *).border-red-200,
+:not(.invoice-paper):not(.invoice-paper *).border-red-300,
+:not(.invoice-paper):not(.invoice-paper *).hover\:border-red-300:hover {
+  border-color: var(--color-danger-border);
+}
+
+:not(.invoice-paper):not(.invoice-paper *).border-amber-200 {
+  border-color: var(--color-accent-border);
+}
+
+:not(.invoice-paper):not(.invoice-paper *).border-emerald-200 {
+  border-color: var(--color-success-border);
+}
+
+/* Typography Roles */
+:not(.invoice-paper):not(.invoice-paper *).text-slate-900 {
+  color: var(--text-primary);
+}
+
+:not(.invoice-paper):not(.invoice-paper *).text-slate-800,
+:not(.invoice-paper):not(.invoice-paper *).text-slate-700 {
+  color: var(--text-strong);
+}
+
+:not(.invoice-paper):not(.invoice-paper *).text-slate-600,
+:not(.invoice-paper):not(.invoice-paper *).text-slate-500 {
+  color: var(--text-secondary);
+}
+
+:not(.invoice-paper):not(.invoice-paper *).text-slate-400,
+:not(.invoice-paper):not(.invoice-paper *).text-slate-300 {
+  color: var(--text-muted);
+}
+
+/* Primary, Accent, Success, Danger Text Roles */
+:not(.invoice-paper):not(.invoice-paper *).text-teal-900,
+:not(.invoice-paper):not(.invoice-paper *).text-teal-800,
+:not(.invoice-paper):not(.invoice-paper *).text-teal-700 {
+  color: var(--color-primary-ink);
+}
+
+:not(.invoice-paper):not(.invoice-paper *).text-emerald-900,
+:not(.invoice-paper):not(.invoice-paper *).text-emerald-800,
+:not(.invoice-paper):not(.invoice-paper *).text-emerald-700 {
+  color: var(--color-success);
+}
+
+:not(.invoice-paper):not(.invoice-paper *).text-amber-900,
+:not(.invoice-paper):not(.invoice-paper *).text-amber-800,
+:not(.invoice-paper):not(.invoice-paper *).text-amber-700 {
+  color: var(--color-accent-ink);
+}
+
+:not(.invoice-paper):not(.invoice-paper *).text-red-800,
+:not(.invoice-paper):not(.invoice-paper *).text-red-700,
+:not(.invoice-paper):not(.invoice-paper *).text-red-600 {
+  color: var(--color-danger);
+}
+
+/* Hover States */
+:not(.invoice-paper):not(.invoice-paper *).hover\:bg-slate-50:hover,
+:not(.invoice-paper):not(.invoice-paper *).hover\:bg-slate-50\/70:hover,
+:not(.invoice-paper):not(.invoice-paper *).hover\:bg-slate-100:hover {
+  background-color: var(--bg-hover);
+}
+
+:not(.invoice-paper):not(.invoice-paper *).hover\:bg-teal-50\/70:hover,
+:not(.invoice-paper):not(.invoice-paper *).hover\:bg-teal-100:hover {
+  background-color: var(--color-primary-soft-hover);
+}
+
+:not(.invoice-paper):not(.invoice-paper *).hover\:bg-red-50:hover {
+  background-color: var(--color-danger-soft);
+}
+
+:not(.invoice-paper):not(.invoice-paper *).hover\:text-slate-900:hover {
+  color: var(--text-primary);
+}
+
+:not(.invoice-paper):not(.invoice-paper *).hover\:text-teal-700:hover,
+:not(.invoice-paper):not(.invoice-paper *).hover\:text-teal-800:hover,
+:not(.invoice-paper):not(.invoice-paper *).hover\:text-teal-900:hover {
+  color: var(--color-primary-ink-hover);
+}
+
+:not(.invoice-paper):not(.invoice-paper *).hover\:text-red-700:hover {
+  color: var(--color-danger);
+}
+
+/* Active Segmented Control Button */
+.bg-slate-100 > button.bg-white {
+  background-color: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-card);
+}
+
+/* Toast Notification */
+[role="status"].bg-slate-900 {
+  background-color: var(--color-primary);
+  border-color: var(--border-subtle);
+  color: var(--color-on-primary);
+}
+
+/* Reusable Theme-Aware KPI Accent Classes */
+.kpi-accent-primary {
+  border-top: 2px solid var(--color-primary);
+}
+
+.kpi-accent-secondary {
+  border-top: 2px solid var(--color-secondary);
+}
+
+.kpi-accent-success {
+  border-top: 2px solid var(--color-success);
+}
+
+.kpi-accent-accent {
+  border-top: 2px solid var(--color-accent);
+}
+
+/* Preserve crisp white paper for QR codes & Printable GST Invoices */
+.qr-paper {
+  background-color: #FFFFFF;
+  border-color: var(--border-subtle);
+}
+
+.invoice-paper {
+  background-color: #FFFFFF;
+  color: #192638;
+}
+
+.invoice-paper .text-teal-800 {
+  color: var(--invoice-brand);
+}
+
+.invoice-paper .text-emerald-700 {
+  color: #16865D;
+}
+
 @media print {
-  body {
-    background: #ffffff !important;
+  body,
+  html.dark body {
+    background: #FFFFFF !important;
+    color: #192638 !important;
   }
   .no-print {
     display: none !important;

@@ -21,10 +21,11 @@ export function generateGstInvoicePdfBuffer(invoice: Invoice, settings: Business
     const right = left + pageWidth;
 
     // Header band
-    doc.rect(left, 36, pageWidth, 84).strokeColor('#cbd5e1').lineWidth(0.8).stroke();
-    doc.font('Helvetica-Bold').fontSize(17).fillColor('#0f766e').text(settings.shop_name.toUpperCase(), left + 12, 46);
+    doc.rect(left, 36, pageWidth, 84).strokeColor('#CBD5E1').lineWidth(0.8).stroke();
+    doc.rect(left, 36, pageWidth, 3).fillColor('#142B46').fill();
+    doc.font('Helvetica-Bold').fontSize(17).fillColor('#142B46').text(settings.shop_name.toUpperCase(), left + 12, 46);
     if (settings.tagline) {
-      doc.font('Helvetica').fontSize(8.5).fillColor('#475569').text(settings.tagline, left + 12, 66);
+      doc.font('Helvetica').fontSize(8.5).fillColor('#718096').text(settings.tagline, left + 12, 66);
     }
     doc
       .font('Helvetica')
@@ -217,8 +218,8 @@ export function generateAccountStatementPdfBuffer(params: {
     const left = 36;
     const pageWidth = doc.page.width - 72;
 
-    doc.font('Helvetica-Bold').fontSize(15).fillColor('#0f766e').text(params.settings.shop_name, left, 36);
-    doc.font('Helvetica').fontSize(8.5).fillColor('#475569').text(
+    doc.font('Helvetica-Bold').fontSize(15).fillColor('#142B46').text(params.settings.shop_name, left, 36);
+    doc.font('Helvetica').fontSize(8.5).fillColor('#718096').text(
       `${params.settings.address}, ${params.settings.city} · Phone: ${params.settings.phone}`,
       left,
       55,

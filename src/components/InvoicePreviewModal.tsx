@@ -61,7 +61,7 @@ export function InvoicePreviewModal({ invoice, settings, onClose }: InvoicePrevi
         </div>
 
         {/* Printable Happy Pharmacy GST Invoice Sheet */}
-        <div className="p-8 text-slate-900">
+        <div className="invoice-paper rounded-b-lg bg-white p-8 text-slate-900">
           <div className="flex flex-wrap items-start justify-between gap-6 border-b border-slate-300 pb-5">
             <div className="space-y-1">
               <h3 className="text-2xl font-bold tracking-tight text-teal-800">{settings.shop_name}</h3>

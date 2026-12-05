@@ -323,7 +323,15 @@ export const api = {
   },
   getInvoice: (id: string) => apiFetch<{ invoice: Invoice; settings: BusinessSettings }>(`/invoices/${id}`),
   createInvoice: (input: {
-    account_id: string;
+    account_id?: string;
+    new_customer?: {
+      name: string;
+      phone?: string;
+      alt_phone?: string;
+      address?: string;
+      gstin?: string;
+      notes?: string;
+    };
     invoice_date?: string;
     due_date?: string | null;
     place_of_supply?: string;
@@ -334,7 +342,7 @@ export const api = {
     payment_reference?: string;
     notes?: string;
   }) =>
-    apiFetch<{ invoice: Invoice; account: Account; cursor: number }>('/invoices', {
+    apiFetch<{ invoice: Invoice; account: Account; customer_created: boolean; cursor: number }>('/invoices', {
       method: 'POST',
       body: input,
       idempotent: true,

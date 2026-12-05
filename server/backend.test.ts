@@ -234,3 +234,109 @@ test('Android SQLite .db migration analyzer and atomic commit import data read-o
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('createInvoice atomically creates a new customer when absent and auto-picks existing customer by phone', () => {
+  const dir = makeTempDir('hpk-inline-cust-');
+  const { db, ledger, events } = buildKhataApp(dir, { seedIfEmpty: false });
+
+  try {
+    // 1. Create GST invoice directly with brand-new customer details
+    const first = ledger.createInvoice(
+      {
+        new_customer: {
+          name: 'Meera Nair',
+          phone: '+91 98290-77665',
+          address: '42 Vaishali Nagar, Jaipur',
+          gstin: '08abcde1234f1z5',
+        },
+        invoice_date: '2026-06-01',
+        items: [
+          {
+            description: 'Augmentin 625 Duo',
+            hsn_code: '3004',
+            quantity: 2,
+            unit: 'Strip',
+            rate_paise: 20000,
+            discount_bps: 0,
+            gst_rate_bps: 1200,
+          },
+        ],
+        paid_paise: 10000,
+        payment_mode: 'UPI',
+      },
+      'desktop-web',
+    );
+
+    assert.equal(first.customer_created, true);
+    assert.equal(first.account.name, 'Meera Nair');
+    assert.equal(first.account.gstin, '08ABCDE1234F1Z5');
+    // 400 + 12% GST = 448.00 (44800 paise), paid 100.00 (10000 paise) => due 34800 paise
+    assert.equal(first.invoice.grand_total_paise, 44800);
+    assert.equal(first.account.current_balance_paise, 34800);
+
+    // Both ACCOUNT INSERT and INVOICE INSERT must be in change_log for Android sync
+    const changes = db.raw
+      .prepare('SELECT entity_type, entity_id, operation FROM change_log ORDER BY cursor ASC')
+      .all() as Array<{ entity_type: string; entity_id: string; operation: string }>;
+    assert.equal(
+      changes.some((c) => c.entity_type === 'ACCOUNT' && c.entity_id === first.account.id && c.operation === 'INSERT'),
+      true,
+    );
+    assert.equal(
+      changes.some((c) => c.entity_type === 'INVOICE' && c.entity_id === first.invoice.id && c.operation === 'INSERT'),
+      true,
+    );
+
+    // 2. Submitting another bill with new_customer carrying the same normalized 10-digit phone must reuse existing customer
+    const second = ledger.createInvoice(
+      {
+        new_customer: {
+          name: 'Meera N.',
+          phone: '09829077665',
+        },
+        invoice_date: '2026-06-02',
+        items: [
+          {
+            description: 'Dolo 650',
+            hsn_code: '3004',
+            quantity: 1,
+            unit: 'Strip',
+            rate_paise: 10000,
+            discount_bps: 0,
+            gst_rate_bps: 1200,
+          },
+        ],
+        paid_paise: 0,
+      },
+      'desktop-web',
+    );
+
+    assert.equal(second.customer_created, false);
+    assert.equal(second.account.id, first.account.id);
+    assert.equal(ledger.listAccounts({ type: 'CUSTOMER' }).length, 1);
+    assert.equal(second.account.current_balance_paise, 34800 + 11200);
+
+    // 3. Invalid invoice items must NOT leave behind an orphan customer record
+    assert.throws(
+      () =>
+        ledger.createInvoice(
+          {
+            new_customer: { name: 'Orphan Check', phone: '9829088899' },
+            items: [],
+          },
+          'desktop-web',
+        ),
+      /at least one line item/i,
+    );
+    assert.equal(ledger.listAccounts({ type: 'CUSTOMER' }).length, 1);
+
+    const integrity = ledger.verifyLedgerBalances();
+    assert.equal(integrity.sqlite_ok, true);
+    assert.equal(integrity.balances_ok, true);
+  } finally {
+    events.destroy();
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+

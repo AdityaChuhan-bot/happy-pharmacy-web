@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Download, Eye, Plus, Search, Trash2, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { CheckCircle2, Download, Eye, Plus, Search, Trash2, UserPlus, X } from 'lucide-react';
 import { api, downloadProtectedFile } from '../lib/api';
+import { filterMatchingCustomers, findAutoMatchCustomer } from '../shared/customerMatch';
 import { calculateInvoiceTotals, formatRupees, rupeesToPaise } from '../shared/money';
 import type { Account, Invoice, PaymentMode } from '../shared/types';
 
@@ -53,7 +54,16 @@ export function InvoicesView({
   // Create Invoice Modal
   const [showCreate, setShowCreate] = useState(false);
   const today = new Date().toISOString().slice(0, 10);
-  const [accountId, setAccountId] = useState('');
+  const [selectedCustomer, setSelectedCustomer] = useState<Account | null>(null);
+  const [autoMatchedBy, setAutoMatchedBy] = useState<'PHONE' | 'NAME' | 'SELECTED' | null>(null);
+  const [pendingPrefillAccountId, setPendingPrefillAccountId] = useState<string | null>(null);
+  const [customerName, setCustomerName] = useState('');
+  const [customerPhone, setCustomerPhone] = useState('');
+  const [customerAddress, setCustomerAddress] = useState('');
+  const [customerGstin, setCustomerGstin] = useState('');
+  const [activeSuggestField, setActiveSuggestField] = useState<'name' | 'phone' | null>(null);
+  const customerNameInputRef = useRef<HTMLInputElement | null>(null);
+
   const [invoiceDate, setInvoiceDate] = useState(today);
   const [dueDate, setDueDate] = useState('');
   const [isInterstate, setIsInterstate] = useState(false);
@@ -89,9 +99,45 @@ export function InvoicesView({
     loadData();
   }, [loadData, refreshSignal]);
 
+  const applySelectedCustomer = useCallback((customer: Account, reason: 'PHONE' | 'NAME' | 'SELECTED') => {
+    setSelectedCustomer(customer);
+    setAutoMatchedBy(reason);
+    setCustomerName(customer.name);
+    setCustomerPhone(customer.phone || '');
+    setCustomerAddress(customer.address || '');
+    setCustomerGstin(customer.gstin || '');
+    setActiveSuggestField(null);
+    setFormError('');
+  }, []);
+
+  const clearSelectedCustomer = useCallback((focusName = false) => {
+    setSelectedCustomer(null);
+    setAutoMatchedBy(null);
+    setPendingPrefillAccountId(null);
+    setCustomerName('');
+    setCustomerPhone('');
+    setCustomerAddress('');
+    setCustomerGstin('');
+    setActiveSuggestField(null);
+    if (focusName) {
+      setTimeout(() => customerNameInputRef.current?.focus(), 0);
+    }
+  }, []);
+
   const openCreateModal = useCallback(
     (prefillAccountId?: string) => {
-      setAccountId(prefillAccountId || customers[0]?.id || '');
+      if (prefillAccountId) {
+        const match = customers.find((c) => c.id === prefillAccountId);
+        if (match) {
+          applySelectedCustomer(match, 'SELECTED');
+          setPendingPrefillAccountId(null);
+        } else {
+          clearSelectedCustomer(false);
+          setPendingPrefillAccountId(prefillAccountId);
+        }
+      } else {
+        clearSelectedCustomer(false);
+      }
       setInvoiceDate(today);
       setDueDate('');
       setIsInterstate(false);
@@ -102,7 +148,7 @@ export function InvoicesView({
       setFormError('');
       setShowCreate(true);
     },
-    [customers, today],
+    [customers, today, applySelectedCustomer, clearSelectedCustomer],
   );
 
   useEffect(() => {
@@ -113,10 +159,79 @@ export function InvoicesView({
   }, [initialOpenCreateForAccountId, openCreateModal, onConsumedInitialCreate]);
 
   useEffect(() => {
-    if (showCreate && !accountId && customers.length > 0) {
-      setAccountId(customers[0].id);
+    if (showCreate && pendingPrefillAccountId && customers.length > 0) {
+      const match = customers.find((c) => c.id === pendingPrefillAccountId);
+      if (match) {
+        applySelectedCustomer(match, 'SELECTED');
+      }
+      setPendingPrefillAccountId(null);
     }
-  }, [showCreate, accountId, customers]);
+  }, [showCreate, pendingPrefillAccountId, customers, applySelectedCustomer]);
+
+  const nameSuggestions = useMemo(() => {
+    if (selectedCustomer || activeSuggestField !== 'name') return [];
+    return filterMatchingCustomers(customers, customerName, 6);
+  }, [customers, customerName, selectedCustomer, activeSuggestField]);
+
+  const phoneSuggestions = useMemo(() => {
+    if (selectedCustomer || activeSuggestField !== 'phone') return [];
+    const digits = customerPhone.replace(/\D/g, '');
+    if (digits.length < 3) return [];
+    return filterMatchingCustomers(customers, customerPhone, 5);
+  }, [customers, customerPhone, selectedCustomer, activeSuggestField]);
+
+  const handleCustomerNameChange = (value: string) => {
+    setCustomerName(value);
+    if (selectedCustomer && value.trim().toLowerCase() !== selectedCustomer.name.trim().toLowerCase()) {
+      setSelectedCustomer(null);
+      setAutoMatchedBy(null);
+      setCustomerPhone('');
+      setCustomerAddress('');
+      setCustomerGstin('');
+    }
+    setActiveSuggestField('name');
+  };
+
+  const handleCustomerNameBlur = () => {
+    setActiveSuggestField((prev) => (prev === 'name' ? null : prev));
+    if (!selectedCustomer && customerName.trim().length >= 3) {
+      const auto = findAutoMatchCustomer(
+        customers,
+        { name: customerName, phone: customerPhone },
+        { allowNameMatch: true },
+      );
+      if (auto) {
+        applySelectedCustomer(auto.customer, auto.matchedBy);
+      }
+    }
+  };
+
+  const handleCustomerPhoneChange = (value: string) => {
+    setCustomerPhone(value);
+    let nextName = customerName;
+    if (selectedCustomer && value.trim() !== (selectedCustomer.phone || '').trim()) {
+      setSelectedCustomer(null);
+      setAutoMatchedBy(null);
+      setCustomerName('');
+      setCustomerAddress('');
+      setCustomerGstin('');
+      nextName = '';
+    }
+    const auto = findAutoMatchCustomer(
+      customers,
+      { name: nextName, phone: value },
+      { allowNameMatch: false },
+    );
+    if (auto) {
+      applySelectedCustomer(auto.customer, auto.matchedBy);
+      return;
+    }
+    setActiveSuggestField('phone');
+  };
+
+  const handleCustomerPhoneBlur = () => {
+    setActiveSuggestField((prev) => (prev === 'phone' ? null : prev));
+  };
 
   const liveTotals = useMemo(() => {
     try {
@@ -144,8 +259,9 @@ export function InvoicesView({
 
   const handleCreateInvoice = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!accountId) {
-      setFormError('Select a customer account.');
+    const trimmedName = customerName.trim();
+    if (!selectedCustomer && !trimmedName) {
+      setFormError('Enter a customer name or select an existing customer.');
       return;
     }
     const validLines = lines.filter((l) => l.description.trim() !== '');
@@ -177,12 +293,31 @@ export function InvoicesView({
       return;
     }
 
+    // Final auto-match check right before submit (e.g., if user typed exact phone/name and pressed Enter)
+    const resolvedExisting =
+      selectedCustomer ||
+      findAutoMatchCustomer(
+        customers,
+        { name: trimmedName, phone: customerPhone },
+        { allowNameMatch: true },
+      )?.customer ||
+      null;
+
     const paidPaise = paidAmount.trim() ? rupeesToPaise(paidAmount) : 0;
     setSubmitting(true);
     setFormError('');
     try {
       const res = await api.createInvoice({
-        account_id: accountId,
+        ...(resolvedExisting
+          ? { account_id: resolvedExisting.id }
+          : {
+              new_customer: {
+                name: trimmedName,
+                phone: customerPhone.trim(),
+                address: customerAddress.trim(),
+                gstin: customerGstin.trim().toUpperCase(),
+              },
+            }),
         invoice_date: invoiceDate,
         due_date: dueDate || null,
         is_interstate: isInterstate,
@@ -192,7 +327,11 @@ export function InvoicesView({
         notes: notes.trim(),
       });
       setShowCreate(false);
-      onDataMutated(`GST Invoice ${res.invoice.invoice_number} finalized.`);
+      onDataMutated(
+        res.customer_created
+          ? `GST Invoice ${res.invoice.invoice_number} finalized & ${res.account.name} added to Customer Khata.`
+          : `GST Invoice ${res.invoice.invoice_number} finalized.`,
+      );
       onViewInvoice(res.invoice.id);
     } catch (err) {
       setFormError((err as Error).message);
@@ -422,27 +561,196 @@ export function InvoicesView({
                 </div>
               )}
 
-              <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-                <div className="md:col-span-2">
-                  <label htmlFor="inv-customer" className="mb-1 block text-xs font-medium text-slate-700">
-                    Customer Account *
-                  </label>
-                  <select
-                    id="inv-customer"
-                    required
-                    value={accountId}
-                    onChange={(e) => setAccountId(e.target.value)}
-                    className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm focus:border-teal-700 focus:outline-none"
-                  >
-                    <option value="">Select customer...</option>
-                    {customers.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.name} {c.phone ? `(${c.phone})` : ''}
-                      </option>
-                    ))}
-                  </select>
+              <div className="rounded-md border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <span className="font-semibold text-slate-800">Customer Details</span>
+                    <span className="text-slate-300">·</span>
+                    {selectedCustomer ? (
+                      <span
+                        data-testid="customer-match-status"
+                        className="inline-flex items-center gap-1.5 font-medium text-teal-700"
+                      >
+                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                        {autoMatchedBy === 'PHONE'
+                          ? 'Auto-matched by phone'
+                          : autoMatchedBy === 'NAME'
+                            ? 'Auto-matched existing customer'
+                            : 'Existing customer linked'}
+                        <span className="text-slate-400">·</span>
+                        <span className="font-mono-tabular text-slate-700">
+                          Balance {formatRupees(selectedCustomer.current_balance_paise)}
+                        </span>
+                      </span>
+                    ) : customerName.trim() ? (
+                      <span
+                        data-testid="customer-match-status"
+                        className="inline-flex items-center gap-1.5 font-medium text-amber-800"
+                      >
+                        <UserPlus className="h-3.5 w-3.5 shrink-0" />
+                        New customer · Will be added to Customer Khata automatically
+                      </span>
+                    ) : (
+                      <span data-testid="customer-match-status" className="text-slate-500">
+                        Type name or phone — existing customers auto-fill, or enter a new customer directly
+                      </span>
+                    )}
+                  </div>
+
+                  {selectedCustomer && (
+                    <button
+                      type="button"
+                      onClick={() => clearSelectedCustomer(true)}
+                      className="text-xs font-medium text-teal-700 hover:text-teal-900 underline-offset-2 hover:underline"
+                    >
+                      Switch / New Customer
+                    </button>
+                  )}
                 </div>
 
+                <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+                  <div className="relative md:col-span-2">
+                    <label htmlFor="inv-customer-name" className="mb-1 block text-xs font-medium text-slate-700">
+                      Customer Name *
+                    </label>
+                    <input
+                      ref={customerNameInputRef}
+                      id="inv-customer-name"
+                      type="text"
+                      required
+                      autoComplete="off"
+                      value={customerName}
+                      onFocus={() => {
+                        if (!selectedCustomer) setActiveSuggestField('name');
+                      }}
+                      onBlur={handleCustomerNameBlur}
+                      onChange={(e) => handleCustomerNameChange(e.target.value)}
+                      placeholder="Search existing customer or type new name..."
+                      className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm focus:border-teal-700 focus:outline-none"
+                    />
+                    {nameSuggestions.length > 0 && (
+                      <div
+                        role="listbox"
+                        aria-label="Matching existing customers"
+                        onMouseDown={(e) => e.preventDefault()}
+                        className="absolute left-0 right-0 top-full z-20 mt-1 max-h-56 overflow-y-auto rounded-md border border-slate-200 bg-white shadow-lg divide-y divide-slate-100"
+                      >
+                        {nameSuggestions.map((c) => (
+                          <button
+                            key={c.id}
+                            type="button"
+                            role="option"
+                            aria-selected={false}
+                            onClick={() => applySelectedCustomer(c, 'SELECTED')}
+                            className="flex w-full items-center justify-between gap-3 px-3 py-2 text-left text-xs hover:bg-teal-50/70"
+                          >
+                            <div className="min-w-0">
+                              <div className="truncate font-medium text-slate-900">{c.name}</div>
+                              <div className="truncate font-mono-tabular text-[11px] text-slate-500">
+                                {c.phone || 'No phone'}
+                                {c.address ? ` · ${c.address}` : ''}
+                              </div>
+                            </div>
+                            <span
+                              className={`shrink-0 font-mono-tabular text-[11px] font-medium ${
+                                c.current_balance_paise > 0 ? 'text-amber-700' : 'text-slate-500'
+                              }`}
+                            >
+                              {c.current_balance_paise > 0
+                                ? `Due ${formatRupees(c.current_balance_paise)}`
+                                : 'Settled'}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="relative md:col-span-2">
+                    <label htmlFor="inv-customer-phone" className="mb-1 block text-xs font-medium text-slate-700">
+                      Phone Number
+                    </label>
+                    <input
+                      id="inv-customer-phone"
+                      type="tel"
+                      autoComplete="off"
+                      value={customerPhone}
+                      onFocus={() => {
+                        if (!selectedCustomer && customerPhone.replace(/\D/g, '').length >= 3) {
+                          setActiveSuggestField('phone');
+                        }
+                      }}
+                      onBlur={handleCustomerPhoneBlur}
+                      onChange={(e) => handleCustomerPhoneChange(e.target.value)}
+                      placeholder="10-digit mobile (auto-picks if saved)"
+                      className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm font-mono-tabular focus:border-teal-700 focus:outline-none"
+                    />
+                    {phoneSuggestions.length > 0 && (
+                      <div
+                        role="listbox"
+                        aria-label="Matching customers by phone"
+                        onMouseDown={(e) => e.preventDefault()}
+                        className="absolute left-0 right-0 top-full z-20 mt-1 max-h-52 overflow-y-auto rounded-md border border-slate-200 bg-white shadow-lg divide-y divide-slate-100"
+                      >
+                        {phoneSuggestions.map((c) => (
+                          <button
+                            key={c.id}
+                            type="button"
+                            role="option"
+                            aria-selected={false}
+                            onClick={() => applySelectedCustomer(c, 'SELECTED')}
+                            className="flex w-full items-center justify-between gap-3 px-3 py-2 text-left text-xs hover:bg-teal-50/70"
+                          >
+                            <div className="min-w-0">
+                              <div className="truncate font-medium text-slate-900">{c.name}</div>
+                              <div className="font-mono-tabular text-[11px] text-slate-500">{c.phone}</div>
+                            </div>
+                            <span className="shrink-0 font-mono-tabular text-[11px] text-slate-600">
+                              {formatRupees(c.current_balance_paise)}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="md:col-span-2">
+                    <label htmlFor="inv-customer-address" className="mb-1 block text-xs font-medium text-slate-700">
+                      Address
+                    </label>
+                    <input
+                      id="inv-customer-address"
+                      type="text"
+                      readOnly={Boolean(selectedCustomer)}
+                      value={customerAddress}
+                      onChange={(e) => setCustomerAddress(e.target.value)}
+                      placeholder="Street, locality, city (optional)"
+                      className={`w-full rounded-md border border-slate-300 px-3 py-2 text-xs focus:border-teal-700 focus:outline-none ${
+                        selectedCustomer ? 'bg-slate-100 text-slate-600' : 'bg-white text-slate-900'
+                      }`}
+                    />
+                  </div>
+
+                  <div className="md:col-span-2">
+                    <label htmlFor="inv-customer-gstin" className="mb-1 block text-xs font-medium text-slate-700">
+                      Customer GSTIN (optional)
+                    </label>
+                    <input
+                      id="inv-customer-gstin"
+                      type="text"
+                      readOnly={Boolean(selectedCustomer)}
+                      value={customerGstin}
+                      onChange={(e) => setCustomerGstin(e.target.value.toUpperCase())}
+                      placeholder="15-character GSTIN (if applicable)"
+                      className={`w-full rounded-md border border-slate-300 px-3 py-2 text-xs font-mono-tabular uppercase focus:border-teal-700 focus:outline-none ${
+                        selectedCustomer ? 'bg-slate-100 text-slate-600' : 'bg-white text-slate-900'
+                      }`}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div>
                   <label htmlFor="inv-date" className="mb-1 block text-xs font-medium text-slate-700">
                     Invoice Date
@@ -708,7 +1016,11 @@ export function InvoicesView({
                   disabled={submitting}
                   className="rounded-md bg-teal-700 px-5 py-2 text-xs font-medium text-white hover:bg-teal-800 disabled:opacity-50"
                 >
-                  {submitting ? 'Finalizing GST Invoice...' : 'Finalize & Save Invoice'}
+                  {submitting
+                    ? 'Finalizing GST Invoice...'
+                    : !selectedCustomer && customerName.trim()
+                      ? 'Add Customer & Finalize Invoice'
+                      : 'Finalize & Save Invoice'}
                 </button>
               </div>
             </form>

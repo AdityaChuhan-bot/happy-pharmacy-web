@@ -1,6 +1,7 @@
 import { ArrowRight, MessageSquare } from 'lucide-react';
 import { formatRupees } from '../shared/money';
 import type { Account, DashboardSummary } from '../shared/types';
+import { SurfaceCard } from './ui/ThemePrimitives';
 
 interface DashboardViewProps {
   summary: DashboardSummary | null;
@@ -38,7 +39,7 @@ export function DashboardView({
     <div className="space-y-6">
       {/* 4-Column Financial KPI Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
-        <div className="rounded-lg border border-slate-200 bg-white p-5">
+        <SurfaceCard accent="primary" className="p-5">
           <p className="text-xs font-medium text-slate-500">Customer Receivables</p>
           <p className="mt-2 font-mono-tabular text-2xl font-semibold text-slate-900">
             {formatRupees(summary.total_receivable_paise)}
@@ -46,9 +47,9 @@ export function DashboardView({
           <p className="mt-1.5 text-xs text-slate-500">
             {summary.overdue_customers_count} due accounts · {summary.customer_count} total customers
           </p>
-        </div>
+        </SurfaceCard>
 
-        <div className="rounded-lg border border-slate-200 bg-white p-5">
+        <SurfaceCard accent="secondary" className="p-5">
           <p className="text-xs font-medium text-slate-500">Supplier Payables</p>
           <p className="mt-2 font-mono-tabular text-2xl font-semibold text-slate-900">
             {formatRupees(summary.total_payable_paise)}
@@ -56,9 +57,9 @@ export function DashboardView({
           <p className="mt-1.5 text-xs text-slate-500">
             {summary.supplier_count} active suppliers
           </p>
-        </div>
+        </SurfaceCard>
 
-        <div className="rounded-lg border border-slate-200 bg-white p-5">
+        <SurfaceCard accent="success" className="p-5">
           <p className="text-xs font-medium text-slate-500">Today&apos;s Collections</p>
           <p className="mt-2 font-mono-tabular text-2xl font-semibold text-emerald-700">
             {formatRupees(summary.today_collections_paise)}
@@ -66,9 +67,9 @@ export function DashboardView({
           <p className="mt-1.5 text-xs text-slate-500">
             Today&apos;s GST billed: <span className="font-mono-tabular">{formatRupees(summary.today_billed_paise)}</span>
           </p>
-        </div>
+        </SurfaceCard>
 
-        <div className="rounded-lg border border-slate-200 bg-white p-5">
+        <SurfaceCard accent="accent" className="p-5">
           <p className="text-xs font-medium text-slate-500">This Month Billed</p>
           <p className="mt-2 font-mono-tabular text-2xl font-semibold text-slate-900">
             {formatRupees(summary.month_billed_paise)}
@@ -77,7 +78,7 @@ export function DashboardView({
             {summary.invoice_count_month} {summary.invoice_count_month === 1 ? 'invoice' : 'invoices'} · GST{' '}
             <span className="font-mono-tabular">{formatRupees(summary.month_gst_paise)}</span>
           </p>
-        </div>
+        </SurfaceCard>
       </div>
 
       {/* Main Split: Recent Activity + Due Follow-ups */}

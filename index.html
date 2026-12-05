@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-palette="navy-platinum" data-theme="light">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -11,11 +11,43 @@
     <meta name="twitter:card" content="summary_large_image" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&family=Public+Sans:wght@400;500;600&display=swap" rel="stylesheet" />
+    <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700&family=Manrope:wght@600;700&display=swap" rel="stylesheet" />
+    <script>
+      (function () {
+        try {
+          var palette = 'navy-platinum';
+          var appearance = 'system';
+          var raw = localStorage.getItem('khata_pro_theme_v1');
+          if (raw) {
+            var parsed = JSON.parse(raw);
+            if (parsed && (parsed.palette === 'navy-platinum' || parsed.palette === 'midnight-emerald')) {
+              palette = parsed.palette;
+            }
+            if (parsed && (parsed.appearance === 'light' || parsed.appearance === 'dark' || parsed.appearance === 'system')) {
+              appearance = parsed.appearance;
+            }
+          } else {
+            var legacy = localStorage.getItem('hpk_theme');
+            if (legacy === 'dark' || legacy === 'light') {
+              appearance = legacy;
+            }
+          }
+          var systemDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+          var mode = appearance === 'dark' ? 'dark' : appearance === 'light' ? 'light' : (systemDark ? 'dark' : 'light');
+          var root = document.documentElement;
+          root.dataset.palette = palette;
+          root.dataset.theme = mode;
+          if (mode === 'dark') {
+            root.classList.add('dark');
+          } else {
+            root.classList.remove('dark');
+          }
+        } catch (e) {}
+      })();
+    </script>
   </head>
-  <body class="bg-slate-50 text-slate-900 antialiased">
+  <body class="antialiased">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
-

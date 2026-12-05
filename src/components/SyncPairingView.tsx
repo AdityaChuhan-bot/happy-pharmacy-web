@@ -117,7 +117,7 @@ export function SyncPairingView({
                 <img
                   src={pairing.qr_data_url}
                   alt="Android Wi-Fi Pairing QR Code"
-                  className="h-52 w-52 rounded border border-slate-200 bg-white p-1"
+                  className="qr-paper h-52 w-52 rounded border border-slate-200 bg-white p-1"
                 />
                 <p className="mt-3 text-xs text-slate-500">Manual 6-Digit Pairing Code</p>
                 <p className="mt-0.5 font-mono-tabular text-2xl font-bold tracking-widest text-slate-900">

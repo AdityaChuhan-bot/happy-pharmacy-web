@@ -7,6 +7,7 @@ import {
   formatInvoiceNumber,
   getFinancialYear,
 } from '../../src/shared/money';
+import { normalizeIndianPhone } from '../../src/shared/migrationLogic';
 import type {
   Account,
   AccountType,
@@ -589,11 +590,19 @@ export class LedgerService {
 
   /**
    * Centrally allocates sequential GST invoice number, stores invoice + items + ledger entry (+ optional immediate payment)
-   * atomically inside BEGIN IMMEDIATE.
+   * atomically inside BEGIN IMMEDIATE. Optionally creates (or auto-picks by phone) a new customer account in the same transaction.
    */
   public createInvoice(
     input: {
-      account_id: string;
+      account_id?: string;
+      new_customer?: {
+        name: string;
+        phone?: string;
+        alt_phone?: string;
+        address?: string;
+        gstin?: string;
+        notes?: string;
+      };
       invoice_date?: string;
       due_date?: string | null;
       place_of_supply?: string;
@@ -606,21 +615,87 @@ export class LedgerService {
       notes?: string;
     },
     sourceDeviceId: string,
-  ): { invoice: Invoice; account: Account; cursor: number } {
+  ): { invoice: Invoice; account: Account; customer_created: boolean; cursor: number } {
     const calc = calculateInvoiceTotals(input.items, Boolean(input.is_interstate), true);
     const paidPaise = Math.max(0, Math.round(Number(input.paid_paise || 0)));
     if (paidPaise > calc.grand_total_paise) {
       throw makeError(400, 'OVERPAYMENT', 'Immediate payment cannot exceed the invoice grand total.');
     }
 
+    const rawAccountId = String(input.account_id || '').trim();
+    const inlineCustomer = input.new_customer;
+    if (!rawAccountId && !String(inlineCustomer?.name || '').trim()) {
+      throw makeError(
+        400,
+        'CUSTOMER_REQUIRED',
+        'Select an existing customer or enter a new customer name.',
+      );
+    }
+
     const result = this.db.runImmediate((conn) => {
-      const account = conn.prepare('SELECT * FROM accounts WHERE id = ?').get(input.account_id) as Account | undefined;
+      const now = new Date().toISOString();
+      let account: Account | undefined;
+      let customerCreated = false;
+      let createdAccountCursor: number | null = null;
+
+      if (rawAccountId) {
+        account = conn.prepare('SELECT * FROM accounts WHERE id = ?').get(rawAccountId) as Account | undefined;
+        if (!account) {
+          throw makeError(404, 'ACCOUNT_NOT_FOUND', 'Customer account not found.');
+        }
+      } else if (inlineCustomer) {
+        const cleanName = String(inlineCustomer.name || '').trim();
+        if (!cleanName) {
+          throw makeError(400, 'NAME_REQUIRED', 'Customer name is required.');
+        }
+        const cleanPhone = String(inlineCustomer.phone || '').trim();
+        const normPhone = normalizeIndianPhone(cleanPhone);
+
+        if (normPhone.length === 10) {
+          const activeCustomers = conn
+            .prepare("SELECT * FROM accounts WHERE account_type = 'CUSTOMER' AND is_archived = 0")
+            .all() as Account[];
+          account = activeCustomers.find((c) => normalizeIndianPhone(c.phone) === normPhone);
+        }
+
+        if (!account) {
+          const newAccountId = crypto.randomUUID();
+          conn
+            .prepare(
+              `INSERT INTO accounts (
+                id, account_type, name, phone, alt_phone, address, gstin, notes,
+                opening_balance_paise, current_balance_paise, is_archived, version, legacy_android_id, created_at, updated_at
+              ) VALUES (?, 'CUSTOMER', ?, ?, ?, ?, ?, ?, 0, 0, 0, 1, NULL, ?, ?)`,
+            )
+            .run(
+              newAccountId,
+              cleanName,
+              cleanPhone,
+              String(inlineCustomer.alt_phone || '').trim(),
+              String(inlineCustomer.address || '').trim(),
+              String(inlineCustomer.gstin || '').trim().toUpperCase(),
+              String(inlineCustomer.notes || '').trim(),
+              now,
+              now,
+            );
+
+          account = conn.prepare('SELECT * FROM accounts WHERE id = ?').get(newAccountId) as Account;
+          createdAccountCursor = this.db.appendChangeLog(
+            'ACCOUNT',
+            newAccountId,
+            'INSERT',
+            { account },
+            sourceDeviceId,
+          );
+          customerCreated = true;
+        }
+      }
+
       if (!account) {
         throw makeError(404, 'ACCOUNT_NOT_FOUND', 'Customer account not found.');
       }
 
       const settings = conn.prepare('SELECT * FROM business_settings WHERE id = 1').get() as BusinessSettings;
-      const now = new Date().toISOString();
       const invoiceDate =
         input.invoice_date && /^\d{4}-\d{2}-\d{2}$/.test(input.invoice_date)
           ? input.invoice_date
@@ -782,8 +857,28 @@ export class LedgerService {
         { invoice, account: updatedAccount },
         sourceDeviceId,
       );
-      return { invoice, account: updatedAccount, cursor };
+      return {
+        invoice,
+        account: updatedAccount,
+        customer_created: customerCreated,
+        created_account_cursor: createdAccountCursor,
+        cursor,
+      };
     });
+
+    if (result.customer_created && result.created_account_cursor !== null) {
+      this.events.broadcast(
+        'change',
+        {
+          cursor: result.created_account_cursor,
+          entity_type: 'ACCOUNT',
+          entity_id: result.account.id,
+          operation: 'INSERT',
+          source_device_id: sourceDeviceId,
+        },
+        result.created_account_cursor,
+      );
+    }
 
     this.events.broadcast(
       'change',
@@ -798,7 +893,12 @@ export class LedgerService {
       },
       result.cursor,
     );
-    return result;
+    return {
+      invoice: result.invoice,
+      account: result.account,
+      customer_created: result.customer_created,
+      cursor: result.cursor,
+    };
   }
 
   public cancelInvoice(invoiceId: string, reason: string, sourceDeviceId: string): { invoice: Invoice; cursor: number } {

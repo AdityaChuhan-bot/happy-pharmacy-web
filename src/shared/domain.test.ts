@@ -12,6 +12,16 @@ import {
 import { decryptBackupBuffer, encryptBackupBuffer } from './cryptoBackup';
 import { analyzeLegacyDataset, normalizeIndianPhone } from './migrationLogic';
 import { buildKhataMessage } from './messaging';
+import { filterMatchingCustomers, findAutoMatchCustomer } from './customerMatch';
+import {
+  DEFAULT_THEME_PREFERENCE,
+  THEME_PALETTES,
+  getPaletteTokens,
+  parseStoredThemePreference,
+  resolveThemeMode,
+  serializeThemePreference,
+} from './theme';
+import type { Account } from './types';
 
 test('integer-paise GST calculation splits CGST and SGST accurately for intra-state invoices', () => {
   const result = calculateInvoiceTotals(
@@ -194,3 +204,116 @@ test('WhatsApp and SMS message builder formats Indian phone and live balance cle
   assert.match(msg.message_text, /₹1,245\.00/);
   assert.match(msg.message_text, /happypharmacy@sbi/);
 });
+
+test('customer lookup ranks exact/prefix matches first and auto-picks existing customers safely', () => {
+  const mkAccount = (overrides: Partial<Account>): Account => ({
+    id: overrides.id || 'acc-1',
+    account_type: overrides.account_type || 'CUSTOMER',
+    name: overrides.name || 'Customer',
+    phone: overrides.phone || '',
+    alt_phone: '',
+    address: overrides.address || '',
+    gstin: overrides.gstin || '',
+    notes: '',
+    opening_balance_paise: 0,
+    current_balance_paise: 0,
+    is_archived: overrides.is_archived ?? 0,
+    version: 1,
+    legacy_android_id: null,
+    created_at: '2026-04-01T00:00:00.000Z',
+    updated_at: '2026-04-01T00:00:00.000Z',
+  });
+
+  const directory: Account[] = [
+    mkAccount({ id: 'c1', name: 'Rajesh Verma', phone: '+91 98290-11111', address: 'Malviya Nagar' }),
+    mkAccount({ id: 'c2', name: 'Sunita Rajeshwari', phone: '9829022222' }),
+    mkAccount({ id: 'c3', name: 'Rajesh', phone: '9829033333' }),
+    mkAccount({ id: 'c4', name: 'Archived Customer', phone: '9829044444', is_archived: 1 }),
+    mkAccount({ id: 's1', account_type: 'SUPPLIER', name: 'Rajesh Pharma Distributors', phone: '9829055555' }),
+  ];
+
+  // Filtering ignores archived customers and suppliers, placing exact match first
+  const matches = filterMatchingCustomers(directory, 'rajesh');
+  assert.deepEqual(
+    matches.map((c) => c.id),
+    ['c3', 'c1', 'c2'],
+  );
+
+  // Auto-pickup on normalized 10-digit Indian phone number (handles +91 and hyphens)
+  const byPhone = findAutoMatchCustomer(directory, { name: 'Any Name', phone: '09829011111' });
+  assert.equal(byPhone?.customer.id, 'c1');
+  assert.equal(byPhone?.matchedBy, 'PHONE');
+
+  // Complete 10-digit unknown phone prevents false merge onto a homonymous existing customer
+  const unknownPhone = findAutoMatchCustomer(
+    directory,
+    { name: 'Rajesh', phone: '9999900000' },
+    { allowNameMatch: true },
+  );
+  assert.equal(unknownPhone, null);
+
+  // Exact unique name match succeeds on blur when phone is blank
+  const byName = findAutoMatchCustomer(directory, { name: 'rajesh verma', phone: '' }, { allowNameMatch: true });
+  assert.equal(byName?.customer.id, 'c1');
+  assert.equal(byName?.matchedBy, 'NAME');
+});
+
+test('theme design system defines exact Navy & Platinum and Midnight Emerald palettes and resolves System Default', () => {
+  // Defaults: Navy & Platinum + System Default
+  assert.deepEqual(DEFAULT_THEME_PREFERENCE, {
+    palette: 'navy-platinum',
+    appearance: 'system',
+  });
+
+  // Exact hex parity for Navy & Platinum Light & Dark
+  const navyLight = getPaletteTokens('navy-platinum', 'light');
+  assert.equal(navyLight.background, '#F5F7FA');
+  assert.equal(navyLight.primary, '#142B46');
+  assert.equal(navyLight.secondary, '#416A91');
+  assert.equal(navyLight.accent, '#AAB7C5');
+  assert.equal(navyLight.success, '#16865D');
+  assert.equal(navyLight.danger, '#D45B5B');
+
+  const navyDark = getPaletteTokens('navy-platinum', 'dark');
+  assert.equal(navyDark.background, '#101A29');
+  assert.equal(navyDark.surface, '#192638');
+  assert.equal(navyDark.elevatedSurface, '#223248');
+  assert.equal(navyDark.primary, '#54799F');
+  assert.equal(navyDark.success, '#40C995');
+  assert.equal(navyDark.danger, '#F07878');
+
+  // Exact hex parity for Midnight Emerald Light & Dark
+  const emeraldLight = getPaletteTokens('midnight-emerald', 'light');
+  assert.equal(emeraldLight.background, '#F7F8F5');
+  assert.equal(emeraldLight.primary, '#087F5B');
+  assert.equal(emeraldLight.secondary, '#A8C5B5');
+  assert.equal(emeraldLight.accent, '#C6A66B');
+
+  const emeraldDark = getPaletteTokens('midnight-emerald', 'dark');
+  assert.equal(emeraldDark.background, '#101714');
+  assert.equal(emeraldDark.surface, '#18231E');
+  assert.equal(emeraldDark.elevatedSurface, '#202C26');
+  assert.equal(emeraldDark.primary, '#25A879');
+  assert.equal(emeraldDark.accent, '#D5B779');
+  assert.equal(THEME_PALETTES['navy-platinum'].isDefault, true);
+
+  // Appearance resolution
+  assert.equal(resolveThemeMode('system', false), 'light');
+  assert.equal(resolveThemeMode('system', true), 'dark');
+  assert.equal(resolveThemeMode('light', true), 'light');
+  assert.equal(resolveThemeMode('dark', false), 'dark');
+
+  // Persistence parsing, serialization, legacy migration, and corrupt fallback
+  const saved = serializeThemePreference({ palette: 'midnight-emerald', appearance: 'dark' });
+  assert.deepEqual(parseStoredThemePreference(saved), {
+    palette: 'midnight-emerald',
+    appearance: 'dark',
+  });
+  assert.deepEqual(parseStoredThemePreference(null, 'dark'), {
+    palette: 'navy-platinum',
+    appearance: 'dark',
+  });
+  assert.deepEqual(parseStoredThemePreference('{bad-json'), DEFAULT_THEME_PREFERENCE);
+});
+
+
