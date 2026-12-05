@@ -1,9 +1,9 @@
 import crypto from 'node:crypto';
-import Database from 'better-sqlite3';
+import SqliteDatabase from './sqlite';
 import { calculateInvoiceTotals, computeSignedBalanceDelta, formatInvoiceNumber, getFinancialYear } from '../src/shared/money';
 
 export class KhataDatabase {
-  private db: Database.Database;
+  private db: SqliteDatabase;
   public readonly dbPath: string;
 
   constructor(dbPath: string, options?: { seedIfEmpty?: boolean }) {
@@ -15,8 +15,8 @@ export class KhataDatabase {
     }
   }
 
-  private openConnection(dbPath: string): Database.Database {
-    const conn = new Database(dbPath);
+  private openConnection(dbPath: string): SqliteDatabase {
+    const conn = new SqliteDatabase(dbPath);
     conn.pragma('journal_mode = WAL');
     conn.pragma('synchronous = FULL');
     conn.pragma('foreign_keys = ON');
@@ -24,7 +24,7 @@ export class KhataDatabase {
     return conn;
   }
 
-  public get raw(): Database.Database {
+  public get raw(): SqliteDatabase {
     return this.db;
   }
 
@@ -44,7 +44,7 @@ export class KhataDatabase {
    * Executes fn inside a SQLite BEGIN IMMEDIATE transaction so concurrent writes
    * from Desktop and Android serialize safely with zero lost updates or deadlocks.
    */
-  public runImmediate<T>(fn: (db: Database.Database) => T): T {
+  public runImmediate<T>(fn: (db: SqliteDatabase) => T): T {
     const tx = this.db.transaction(() => fn(this.db));
     return tx.immediate();
   }

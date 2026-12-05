@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import Database from 'better-sqlite3';
+import Database from './sqlite';
 import { buildKhataApp } from '../server';
 import { executeWithIdempotency } from './security';
 

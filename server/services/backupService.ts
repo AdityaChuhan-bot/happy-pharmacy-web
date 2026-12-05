@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import Database from 'better-sqlite3';
+import Database from '../sqlite';
 import type { ServerConfig } from '../config';
 import { resolveSafePath } from '../config';
 import type { KhataDatabase } from '../db';

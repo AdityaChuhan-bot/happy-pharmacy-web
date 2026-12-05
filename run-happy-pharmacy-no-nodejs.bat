@@ -161,7 +161,7 @@ if not exist "%APP_DIR%\node_modules\.hpk-install-ok" set "NEED_INSTALL=1"
 if not exist "%APP_DIR%\node_modules\.bin\tsx.cmd" set "NEED_INSTALL=1"
 if not exist "%APP_DIR%\node_modules\vite\package.json" set "NEED_INSTALL=1"
 if not exist "%APP_DIR%\node_modules\express\package.json" set "NEED_INSTALL=1"
-if not exist "%APP_DIR%\node_modules\better-sqlite3\package.json" set "NEED_INSTALL=1"
+if not exist "%APP_DIR%\node_modules\node-forge\package.json" set "NEED_INSTALL=1"
 
 if "%NEED_INSTALL%"=="1" (
     echo [3/4] Installing project dependencies ^(first run or updated package.json^)...
@@ -193,6 +193,7 @@ set "HTTPS_PORT=8443"
 set "ENABLE_LOCAL_HTTPS=true"
 set "ENFORCE_LAN_ONLY=true"
 set "DATA_DIR=%APP_DIR%\data"
+set "NODE_OPTIONS=--no-warnings=ExperimentalWarning"
 
 echo.
 echo [4/4] Starting Happy Pharmacy Khata local server...
