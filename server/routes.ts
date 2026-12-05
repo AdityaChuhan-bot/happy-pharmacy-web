@@ -4,7 +4,7 @@ import os from 'node:os';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
 import type { ServerConfig } from './config';
-import { detectLanIpv4Addresses, isLoopbackIp } from './config';
+import { detectLanInterfaces, isLoopbackIp } from './config';
 import type { KhataDatabase } from './db';
 import type { SyncEventBus } from './events';
 import {
@@ -184,18 +184,36 @@ export function createApiRouter(deps: {
 
   // 3. System network & pairing administration
   router.get('/system/network', (_req, res) => {
+    const lanInterfaces = detectLanInterfaces();
+    const lanIps = lanInterfaces.map((i) => i.address);
+    const activeTls = lanIps.length > 0 ? security.refreshTlsMaterialForLanIps(lanIps) : security.tlsMaterial;
+    const primaryLanIp = lanIps[0] ?? null;
+    const sanSet = new Set(activeTls.sanIps);
+    const certCoversLanIp = lanIps.length > 0 && lanIps.every((ip) => sanSet.has(ip));
+
     const info: NetworkInfo = {
       desktop_id: security.desktopId,
       desktop_name: security.getDesktopDisplayName(),
       hostname: os.hostname(),
-      mdns_host: 'happy-pharmacy.local',
-      lan_ips: detectLanIpv4Addresses(),
+      lan_ips: lanIps,
+      lan_interfaces: lanInterfaces.map((i) => ({
+        name: i.name,
+        address: i.address,
+        is_override: i.isOverride,
+      })),
+      primary_lan_ip: primaryLanIp,
+      pairing_url: primaryLanIp && config.enableLocalHttps ? `https://${primaryLanIp}:${config.httpsPort}` : null,
+      has_usable_lan_ip: lanIps.length > 0,
       http_port: config.port,
       https_port: config.httpsPort,
       https_enabled: config.enableLocalHttps,
-      spki_sha256_pin: security.tlsMaterial.spkiSha256Pin,
-      visual_fingerprint: security.tlsMaterial.visualFingerprintHex,
-      cert_fingerprint_sha256: security.tlsMaterial.certFingerprintSha256,
+      spki_sha256_pin: activeTls.spkiSha256Pin,
+      visual_fingerprint: activeTls.visualFingerprintHex,
+      cert_fingerprint_sha256: activeTls.certFingerprintSha256,
+      cert_status: activeTls.regenerated ? 'REGENERATED' : 'VALID',
+      cert_san_ips: activeTls.sanIps,
+      cert_covers_lan_ip: certCoversLanIp,
+      cert_valid_until: activeTls.validToIso,
       data_dir: config.dataDir,
       enforce_lan_only: config.enforceLanOnly,
       latest_cursor: db.getLatestCursor(),

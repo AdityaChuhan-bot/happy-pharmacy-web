@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
+  CheckCircle2,
   Copy,
   Download,
   QrCode,
@@ -29,11 +31,13 @@ export function SyncPairingView({
   const [changes, setChanges] = useState<ChangeLogEvent[]>([]);
   const [pairing, setPairing] = useState<PairingSessionResponse | null>(null);
   const [creatingPair, setCreatingPair] = useState(false);
+  const [checkingNetwork, setCheckingNetwork] = useState(false);
   const [copiedKey, setCopiedKey] = useState('');
   const [error, setError] = useState('');
 
   const loadAll = useCallback(async () => {
     setError('');
+    setCheckingNetwork(true);
     try {
       const [netRes, devRes, chgRes] = await Promise.all([
         api.getNetworkInfo(),
@@ -45,6 +49,8 @@ export function SyncPairingView({
       setChanges(chgRes.changes.slice(-15).reverse());
     } catch (err) {
       setError((err as Error).message);
+    } finally {
+      setCheckingNetwork(false);
     }
   }, []);
 
@@ -58,7 +64,11 @@ export function SyncPairingView({
     try {
       const session = await api.createPairingSession();
       setPairing(session);
+      // Refresh network diagnostics in case the server certificate SANs were regenerated for a new LAN IP
+      const latestNet = await api.getNetworkInfo();
+      setNetwork(latestNet);
     } catch (err) {
+      setPairing(null);
       setError((err as Error).message);
     } finally {
       setCreatingPair(false);
@@ -85,10 +95,13 @@ export function SyncPairingView({
     }
   };
 
-  const detectedLanIps = network?.lan_ips || [];
   const httpsPort = network?.https_port || 8443;
-  const primaryLanUrl =
-    detectedLanIps.length > 0 ? `https://${detectedLanIps[0]}:${httpsPort}` : `https://happy-pharmacy.local:${httpsPort}`;
+  const hasUsableLanIp = Boolean(network?.has_usable_lan_ip && network.primary_lan_ip);
+  const httpsEnabled = Boolean(network?.https_enabled);
+  const canGenerateQr = Boolean(network && httpsEnabled && hasUsableLanIp);
+  const pairingUrl = network?.pairing_url || null;
+  const lanInterfaces = network?.lan_interfaces || [];
+  const certSanIps = (network?.cert_san_ips || []).filter((ip) => ip !== '127.0.0.1');
 
   return (
     <div className="space-y-6">
@@ -98,30 +111,54 @@ export function SyncPairingView({
         </div>
       )}
 
-      {network && !network.https_enabled && (
-        <div className="rounded-md border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800">
-          Local HTTPS is currently disabled. Start the server with{' '}
-          <code className="font-mono-tabular font-semibold">ENABLE_LOCAL_HTTPS=true</code> so the Android app can
-          connect over pinned HTTPS on port {httpsPort}.
+      {network && !httpsEnabled && (
+        <div className="flex items-start gap-2.5 rounded-md border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+          <div>
+            <p className="font-semibold">Local HTTPS is disabled — Android pairing is blocked</p>
+            <p className="mt-0.5">
+              Start the server with{' '}
+              <code className="font-mono-tabular font-semibold">ENABLE_LOCAL_HTTPS=true</code> so the Android app can
+              connect over pinned HTTPS on port {httpsPort}.
+            </p>
+          </div>
         </div>
       )}
 
-      {network && network.https_enabled && detectedLanIps.length === 0 && (
-        <div className="rounded-md border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800">
-          No private Wi-Fi/Ethernet LAN IPv4 address was detected on this machine. Connect this PC to your pharmacy
-          Wi-Fi network (or set <code className="font-mono-tabular font-semibold">HOST_LAN_IP</code>) before scanning
-          the QR code from Android.
+      {network && httpsEnabled && !hasUsableLanIp && (
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 rounded-md border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800">
+          <div className="flex items-start gap-2.5 min-w-0 flex-1">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+            <div className="min-w-0">
+              <p className="font-semibold">No reachable Wi-Fi or Ethernet LAN IPv4 address detected</p>
+              <p className="mt-0.5 leading-relaxed">
+                Pairing QR generation is paused so Android never receives an unresolvable address. Connect this laptop
+                to your shop Wi-Fi network (or set <code className="font-mono-tabular font-semibold">HOST_LAN_IP</code>{' '}
+                to your private LAN IPv4, e.g. <code className="font-mono-tabular">192.168.1.42</code>), then click{' '}
+                <strong>Re-check Network</strong>.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={loadAll}
+            disabled={checkingNetwork}
+            className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 shrink-0 self-start sm:self-center"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${checkingNetwork ? 'animate-spin' : ''}`} />
+            {checkingNetwork ? 'Checking...' : 'Re-check Network'}
+          </button>
         </div>
       )}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Left: QR Device Pairing */}
+        {/* Left: QR Device Pairing & Network Diagnostics */}
         <section className="lg:col-span-5 rounded-lg border border-slate-200 bg-white p-6 space-y-5">
           <div className="flex items-start justify-between gap-3">
             <div>
               <h2 className="text-base font-semibold text-slate-900">Pair Android Phone</h2>
               <p className="mt-0.5 text-xs text-slate-500">
-                Generates a 3-minute single-use v1 pairing QR with local HTTPS LAN endpoints &amp; SPKI pin
+                Generates a 3-minute single-use v1 pairing QR with verified private LAN IPv4 HTTPS endpoints &amp; SPKI pin
               </p>
             </div>
             <QrCode className="h-5 w-5 text-teal-700 shrink-0" />
@@ -147,15 +184,19 @@ export function SyncPairingView({
                 <p className="mt-1 font-mono-tabular text-[11px] text-slate-500">
                   Protocol v{pairing.qr_payload.v} · Expires at {new Date(pairing.expires_at).toLocaleTimeString()}
                 </p>
-                <p className="mt-1.5 text-center font-mono-tabular text-[11px] text-slate-600 break-all">
-                  {pairing.qr_payload.urls[0]}
-                </p>
+                <div className="mt-2 w-full space-y-1 text-center">
+                  {pairing.qr_payload.urls.map((u) => (
+                    <p key={u} className="font-mono-tabular text-[11px] text-slate-700 break-all">
+                      {u}
+                    </p>
+                  ))}
+                </div>
               </div>
               <button
                 type="button"
                 onClick={handleGeneratePairing}
-                disabled={creatingPair}
-                className="inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                disabled={creatingPair || !canGenerateQr}
+                className="inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <RefreshCw className="h-3.5 w-3.5" />
                 Generate Fresh Code
@@ -164,14 +205,15 @@ export function SyncPairingView({
           ) : (
             <div className="rounded-md border border-slate-200 bg-slate-50 p-6 text-center space-y-3">
               <p className="text-xs leading-relaxed text-slate-600">
-                Open <strong>Happy Pharmacy Khata</strong> on your Android phone (on the same shop Wi-Fi) and scan
-                the QR code to pair securely with persistent device credentials.
+                {canGenerateQr
+                  ? 'Open Happy Pharmacy Khata on your Android phone (on the same shop Wi-Fi) and scan the QR code to pair securely with persistent device credentials.'
+                  : 'Connect this laptop to a private Wi-Fi or Ethernet network with Local HTTPS enabled to generate a pairing QR code.'}
               </p>
               <button
                 type="button"
                 onClick={handleGeneratePairing}
-                disabled={creatingPair}
-                className="inline-flex items-center gap-1.5 rounded-md bg-teal-700 px-4 py-2 text-xs font-medium text-white hover:bg-teal-800"
+                disabled={creatingPair || !canGenerateQr}
+                className="inline-flex items-center gap-1.5 rounded-md bg-teal-700 px-4 py-2 text-xs font-medium text-white hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <QrCode className="h-3.5 w-3.5" />
                 {creatingPair ? 'Generating...' : 'Generate Pairing QR Code'}
@@ -179,24 +221,102 @@ export function SyncPairingView({
             </div>
           )}
 
-          {/* Local HTTPS & SPKI Pin Details */}
+          {/* Wi-Fi, HTTPS & TLS Certificate Diagnostics */}
           {network && (
             <div className="space-y-3 border-t border-slate-200 pt-4 text-xs">
               <div className="flex items-center justify-between gap-2">
-                <span className="font-medium text-slate-700">Android HTTPS LAN URL</span>
+                <span className="font-semibold text-slate-900">Pairing Diagnostics</span>
                 <button
                   type="button"
-                  onClick={() => copyValue('url', primaryLanUrl)}
-                  className="inline-flex items-center gap-1 font-mono-tabular text-teal-700 hover:text-teal-800"
+                  onClick={loadAll}
+                  disabled={checkingNetwork}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-teal-700 hover:text-teal-800"
                 >
-                  {primaryLanUrl}
-                  {copiedKey === 'url' ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                  <RefreshCw className={`h-3 w-3 ${checkingNetwork ? 'animate-spin' : ''}`} />
+                  Refresh
                 </button>
               </div>
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-medium text-slate-700">mDNS Hostname</span>
-                <span className="font-mono-tabular text-slate-900">{network.mdns_host}</span>
+
+              <div className="rounded-md border border-slate-200 bg-slate-50 p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-600">Usable LAN IPv4</span>
+                  {hasUsableLanIp ? (
+                    <span className="inline-flex items-center gap-1 font-medium text-emerald-700">
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      Detected
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 font-medium text-amber-700">
+                      <AlertTriangle className="h-3.5 w-3.5" />
+                      Not Detected
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex items-start justify-between gap-2">
+                  <span className="text-slate-600 shrink-0">Detected LAN IP(s)</span>
+                  {lanInterfaces.length > 0 ? (
+                    <div className="text-right space-y-0.5">
+                      {lanInterfaces.map((iface) => (
+                        <div key={`${iface.name}-${iface.address}`} className="font-mono-tabular text-slate-900">
+                          {iface.address}{' '}
+                          <span className="font-sans text-[11px] text-slate-500">
+                            ({iface.is_override ? 'HOST_LAN_IP' : iface.name})
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <span className="font-mono-tabular text-slate-500">None</span>
+                  )}
+                </div>
+
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-600">HTTPS Pairing URL</span>
+                  {pairingUrl ? (
+                    <button
+                      type="button"
+                      onClick={() => copyValue('url', pairingUrl)}
+                      className="inline-flex items-center gap-1 font-mono-tabular text-teal-700 hover:text-teal-800"
+                    >
+                      {pairingUrl}
+                      {copiedKey === 'url' ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                    </button>
+                  ) : (
+                    <span className="font-mono-tabular text-slate-500">Unavailable</span>
+                  )}
+                </div>
+
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-600">HTTPS Listener</span>
+                  <span className="font-mono-tabular text-slate-900">
+                    {httpsEnabled ? `0.0.0.0:${httpsPort} (Active)` : `Port ${httpsPort} (Disabled)`}
+                  </span>
+                </div>
+
+                <div className="flex items-start justify-between gap-2">
+                  <span className="text-slate-600 shrink-0">TLS Certificate</span>
+                  <div className="text-right">
+                    <p
+                      className={
+                        !hasUsableLanIp || network.cert_covers_lan_ip
+                          ? 'font-medium text-emerald-700'
+                          : 'font-medium text-amber-700'
+                      }
+                    >
+                      {network.cert_status === 'REGENERATED' ? 'Valid (Refreshed)' : 'Valid'}
+                      {hasUsableLanIp && (network.cert_covers_lan_ip ? ' · SAN matches LAN IP' : ' · SAN refresh pending')}
+                    </p>
+                    <p className="font-mono-tabular text-[10px] text-slate-500">
+                      SAN IPs: {certSanIps.length > 0 ? certSanIps.join(', ') : '127.0.0.1 only'}
+                      {network.cert_valid_until
+                        ? ` · Valid until ${new Date(network.cert_valid_until).toLocaleDateString()}`
+                        : ''}
+                    </p>
+                  </div>
+                </div>
               </div>
+
               <div>
                 <div className="flex items-center justify-between">
                   <span className="font-medium text-slate-700">Visual Certificate Fingerprint</span>
@@ -347,24 +467,25 @@ export function SyncPairingView({
             </div>
             <ul className="list-disc pl-5 space-y-1.5 leading-relaxed">
               <li>
-                <strong>Always-On Windows Service:</strong> Run the included Windows service installer script once as
-                Administrator. The local server stays running even when Chrome is closed and auto-starts after Windows
-                restarts.
+                <strong>Portable Windows Launch (No Admin Needed):</strong> Run{' '}
+                <code className="font-mono-tabular">run-happy-pharmacy-no-nodejs.bat</code> from your extracted folder.
+                It uses an isolated portable Node.js runtime and preserves your SQLite ledger across restarts.
               </li>
               <li>
-                <strong>Private Wi-Fi Only:</strong> Ensure your shop Wi-Fi network profile in Windows Settings is set
-                to <strong>Private</strong>. The firewall rule opens TCP port <code className="font-mono-tabular">8443</code>{' '}
-                only on Private networks—never on Public networks or the internet.
+                <strong>Private Wi-Fi &amp; Windows Firewall (Port {httpsPort}):</strong> Set your shop Wi-Fi profile in
+                Windows Settings to <strong>Private</strong>. When Windows Defender Firewall prompts for Node.js, allow{' '}
+                <strong>Private networks</strong> so your Android phone can reach inbound TCP port{' '}
+                <code className="font-mono-tabular">{httpsPort}</code> over local Wi-Fi—never allow Public networks.
               </li>
               <li>
-                <strong>Stable IP Address:</strong> Reserve a static LAN IP for this desktop PC in your shop Wi-Fi
-                router&apos;s DHCP table (e.g. <code className="font-mono-tabular">192.168.1.50</code>) so Android reconnects
-                immediately after router power cuts.
+                <strong>Automatic IP &amp; Certificate Pin Sync:</strong> Pairing QR codes use only your laptop&apos;s
+                real private Wi-Fi/Ethernet IPv4 address. If your router assigns a new IP later, the local HTTPS
+                certificate refreshes its IP SAN automatically—simply generate and scan a fresh QR code to pin it.
               </li>
               <li>
-                <strong>Android Offline Queue:</strong> If the phone temporarily loses shop Wi-Fi, new entries queue
-                locally and invoices receive a provisional draft tag until the server assigns the official sequential
-                GST invoice number on reconnect.
+                <strong>Stable IP Address:</strong> Reserve a static LAN IP for this laptop in your shop Wi-Fi
+                router&apos;s DHCP table (e.g. <code className="font-mono-tabular">192.168.1.50</code>) so Android
+                reconnects immediately after router power cuts.
               </li>
             </ul>
             <div className="flex items-center gap-2 pt-1 text-[11px] text-slate-500">

@@ -6,7 +6,7 @@ import type { NextFunction, Request, Response } from 'express';
 import forge from 'node-forge';
 import QRCode from 'qrcode';
 import type { ServerConfig } from './config';
-import { detectLanIpv4Addresses, isPrivateOrLoopbackIp } from './config';
+import { detectLanIpv4Addresses, isPrivateLanIpv4, isPrivateOrLoopbackIp } from './config';
 import type { KhataDatabase } from './db';
 import type { PairingQrPayload, PairingSessionResponse } from '../src/shared/types';
 
@@ -17,6 +17,8 @@ export interface LocalTlsMaterial {
   spkiSha256Pin: string;
   visualFingerprintHex: string;
   certFingerprintSha256: string;
+  sanIps: string[];
+  validToIso: string;
   regenerated: boolean;
   regenerationReason: string | null;
 }
@@ -38,7 +40,7 @@ export function timingSafeEqualsHex(a: string, b: string): boolean {
 }
 
 /**
- * Formats a 32-byte SHA-256 digest as 8 space-separated 4-char uppercase hex groups,
+ * Formats a 32-byte SHA-256 digest as 8/16 space-separated 4-char uppercase hex groups,
  * matching Android PinEncoding.formatDigestAsVisualHex().
  */
 export function formatDigestAsVisualHex(digest: Buffer): string {
@@ -48,6 +50,20 @@ export function formatDigestAsVisualHex(digest: Buffer): string {
     groups.push(hex.slice(i, i + 4));
   }
   return groups.join(' ');
+}
+
+/**
+ * Extracts IPv4 addresses embedded in an X.509 certificate's Subject Alternative Name extension.
+ */
+export function extractSanIpAddresses(cert: crypto.X509Certificate): string[] {
+  const san = cert.subjectAltName || '';
+  const ips: string[] = [];
+  const regex = /IP Address:([0-9.]+)/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(san)) !== null) {
+    ips.push(match[1]);
+  }
+  return ips;
 }
 
 function writeFileAtomic(filePath: string, content: string, mode: number): void {
@@ -78,11 +94,37 @@ function hasValidPrivateKeyPemBoundaries(pem: string): boolean {
   );
 }
 
+function validateCaOnly(caCertPath: string, caKeyPath: string): { caCertPem: string; caKeyPem: string } | null {
+  try {
+    if (!fs.existsSync(caCertPath) || !fs.existsSync(caKeyPath)) return null;
+    if (fs.statSync(caCertPath).size === 0 || fs.statSync(caKeyPath).size === 0) return null;
+    const caCertPem = fs.readFileSync(caCertPath, 'utf8');
+    const caKeyPem = fs.readFileSync(caKeyPath, 'utf8');
+    if (!hasValidCertPemBoundaries(caCertPem) || !hasValidPrivateKeyPemBoundaries(caKeyPem)) return null;
+
+    const caX509 = new crypto.X509Certificate(caCertPem);
+    const caKeyObj = crypto.createPrivateKey(caKeyPem);
+    if (!caX509.checkPrivateKey(caKeyObj)) return null;
+
+    const nowMs = Date.now();
+    const caNotBefore = Date.parse(caX509.validFrom);
+    const caNotAfter = Date.parse(caX509.validTo);
+    const oneDayMs = 24 * 60 * 60 * 1000;
+    if (Number.isNaN(caNotBefore) || Number.isNaN(caNotAfter)) return null;
+    if (nowMs < caNotBefore || nowMs >= caNotAfter - oneDayMs) return null;
+
+    return { caCertPem, caKeyPem };
+  } catch {
+    return null;
+  }
+}
+
 function validateAndParseTlsMaterial(params: {
   caCertPath: string;
   caKeyPath: string;
   serverCertPath: string;
   serverKeyPath: string;
+  requiredLanIps: string[];
 }):
   | {
       ok: true;
@@ -92,8 +134,12 @@ function validateAndParseTlsMaterial(params: {
       spkiSha256Pin: string;
       visualFingerprintHex: string;
       certFingerprintSha256: string;
+      sanIps: string[];
+      validToIso: string;
     }
-  | { ok: false; reason: string } {
+  | { ok: false; reason: string; reusableCa: { caCertPem: string; caKeyPem: string } | null } {
+  const reusableCa = validateCaOnly(params.caCertPath, params.caKeyPath);
+
   const requiredFiles: Array<[string, string]> = [
     ['happy-pharmacy-root-ca.crt', params.caCertPath],
     ['happy-pharmacy-root-ca.key', params.caKeyPath],
@@ -103,11 +149,11 @@ function validateAndParseTlsMaterial(params: {
 
   for (const [label, filePath] of requiredFiles) {
     if (!fs.existsSync(filePath)) {
-      return { ok: false, reason: `missing ${label}` };
+      return { ok: false, reason: `missing ${label}`, reusableCa };
     }
     const stat = fs.statSync(filePath);
     if (!stat.isFile() || stat.size === 0) {
-      return { ok: false, reason: `empty (0-byte) ${label}` };
+      return { ok: false, reason: `empty (0-byte) ${label}`, reusableCa };
     }
   }
 
@@ -122,20 +168,20 @@ function validateAndParseTlsMaterial(params: {
     serverCertPem = fs.readFileSync(params.serverCertPath, 'utf8');
     serverKeyPem = fs.readFileSync(params.serverKeyPath, 'utf8');
   } catch (err) {
-    return { ok: false, reason: `unreadable certificate files (${(err as Error).message})` };
+    return { ok: false, reason: `unreadable certificate files (${(err as Error).message})`, reusableCa };
   }
 
   if (!hasValidCertPemBoundaries(caCertPem)) {
-    return { ok: false, reason: 'invalid PEM header/footer in happy-pharmacy-root-ca.crt' };
+    return { ok: false, reason: 'invalid PEM header/footer in happy-pharmacy-root-ca.crt', reusableCa: null };
   }
   if (!hasValidPrivateKeyPemBoundaries(caKeyPem)) {
-    return { ok: false, reason: 'invalid PEM header/footer in happy-pharmacy-root-ca.key' };
+    return { ok: false, reason: 'invalid PEM header/footer in happy-pharmacy-root-ca.key', reusableCa: null };
   }
   if (!hasValidCertPemBoundaries(serverCertPem)) {
-    return { ok: false, reason: 'invalid PEM header/footer in server.crt' };
+    return { ok: false, reason: 'invalid PEM header/footer in server.crt', reusableCa };
   }
   if (!hasValidPrivateKeyPemBoundaries(serverKeyPem)) {
-    return { ok: false, reason: 'invalid PEM header/footer in server.key' };
+    return { ok: false, reason: 'invalid PEM header/footer in server.key', reusableCa };
   }
 
   try {
@@ -145,13 +191,13 @@ function validateAndParseTlsMaterial(params: {
     const serverKeyObj = crypto.createPrivateKey(serverKeyPem);
 
     if (!caX509.checkPrivateKey(caKeyObj)) {
-      return { ok: false, reason: 'root CA certificate does not match private key' };
+      return { ok: false, reason: 'root CA certificate does not match private key', reusableCa: null };
     }
     if (!serverX509.checkPrivateKey(serverKeyObj)) {
-      return { ok: false, reason: 'server certificate does not match server private key' };
+      return { ok: false, reason: 'server certificate does not match server private key', reusableCa };
     }
     if (!serverX509.verify(caX509.publicKey)) {
-      return { ok: false, reason: 'server certificate is not signed by local root CA' };
+      return { ok: false, reason: 'server certificate is not signed by local root CA', reusableCa };
     }
 
     const nowMs = Date.now();
@@ -161,10 +207,21 @@ function validateAndParseTlsMaterial(params: {
     const oneDayMs = 24 * 60 * 60 * 1000;
 
     if (Number.isNaN(serverNotBefore) || Number.isNaN(serverNotAfter) || Number.isNaN(caNotAfter)) {
-      return { ok: false, reason: 'unparseable certificate validity dates' };
+      return { ok: false, reason: 'unparseable certificate validity dates', reusableCa };
     }
     if (nowMs < serverNotBefore || nowMs >= serverNotAfter - oneDayMs || nowMs >= caNotAfter - oneDayMs) {
-      return { ok: false, reason: 'certificate is expired or expiring within 24 hours' };
+      return { ok: false, reason: 'certificate is expired or expiring within 24 hours', reusableCa };
+    }
+
+    const sanIps = extractSanIpAddresses(serverX509);
+    const sanIpSet = new Set(sanIps);
+    const missingLanIps = params.requiredLanIps.filter((ip) => isPrivateLanIpv4(ip) && !sanIpSet.has(ip));
+    if (missingLanIps.length > 0) {
+      return {
+        ok: false,
+        reason: `server certificate SAN list does not include current LAN IP(s): ${missingLanIps.join(', ')}`,
+        reusableCa,
+      };
     }
 
     const spkiDer = serverX509.publicKey.export({ type: 'spki', format: 'der' });
@@ -181,18 +238,21 @@ function validateAndParseTlsMaterial(params: {
       spkiSha256Pin,
       visualFingerprintHex,
       certFingerprintSha256,
+      sanIps,
+      validToIso: new Date(serverNotAfter).toISOString(),
     };
   } catch (err) {
-    return { ok: false, reason: `malformed X.509 or private key (${(err as Error).message})` };
+    return { ok: false, reason: `malformed X.509 or private key (${(err as Error).message})`, reusableCa };
   }
 }
 
 /**
  * Generates (or loads & validates existing) pharmacy-owned Local Private Root CA + Server SAN TLS certificate
  * and calculates the SHA-256 SPKI pin for Android OkHttp PinnedSpkiTrustManager.
- * Automatically repairs missing, zero-byte, truncated, corrupted, mismatched, or expired cert files.
+ * Automatically repairs missing, zero-byte, truncated, corrupted, mismatched, expired, or LAN-IP-outdated certs.
+ * Preserves the existing valid Root CA when regenerating the server leaf certificate for a changed LAN IP.
  */
-export function ensureLocalTlsCertificates(certsDir: string): LocalTlsMaterial {
+export function ensureLocalTlsCertificates(certsDir: string, lanIpsOverride?: string[]): LocalTlsMaterial {
   fs.mkdirSync(certsDir, { recursive: true });
 
   const caCertPath = path.join(certsDir, 'happy-pharmacy-root-ca.crt');
@@ -200,11 +260,14 @@ export function ensureLocalTlsCertificates(certsDir: string): LocalTlsMaterial {
   const serverCertPath = path.join(certsDir, 'server.crt');
   const serverKeyPath = path.join(certsDir, 'server.key');
 
+  const currentLanIps = (lanIpsOverride ?? detectLanIpv4Addresses()).filter(isPrivateLanIpv4);
+
   const existing = validateAndParseTlsMaterial({
     caCertPath,
     caKeyPath,
     serverCertPath,
     serverKeyPath,
+    requiredLanIps: currentLanIps,
   });
 
   if (existing.ok) {
@@ -215,47 +278,78 @@ export function ensureLocalTlsCertificates(certsDir: string): LocalTlsMaterial {
       spkiSha256Pin: existing.spkiSha256Pin,
       visualFingerprintHex: existing.visualFingerprintHex,
       certFingerprintSha256: existing.certFingerprintSha256,
+      sanIps: existing.sanIps,
+      validToIso: existing.validToIso,
       regenerated: false,
       regenerationReason: null,
     };
   }
 
   console.warn(
-    `[Happy Pharmacy Khata] Local TLS certificate bundle requires regeneration (${existing.reason}). Generating fresh Root CA and Server SAN certificate...`,
+    `[Happy Pharmacy Khata] Local TLS certificate bundle requires regeneration (${existing.reason}). Generating updated certificate...`,
   );
 
-  // Remove any invalid/zero-byte leftovers before atomic regeneration
-  for (const filePath of [caCertPath, caKeyPath, serverCertPath, serverKeyPath]) {
-    try {
-      if (fs.existsSync(filePath)) {
-        fs.unlinkSync(filePath);
-      }
-    } catch {
-      // continue; atomic write will overwrite
-    }
-  }
-
-  const caKeys = forge.pki.rsa.generateKeyPair(2048);
-  const caCert = forge.pki.createCertificate();
-  caCert.publicKey = caKeys.publicKey;
-  caCert.serialNumber = crypto.randomBytes(8).toString('hex');
   const now = new Date();
-  caCert.validity.notBefore = new Date(now.getTime() - 86400000);
-  caCert.validity.notAfter = new Date(now.getTime() + 10 * 365 * 86400000);
-
   const caAttrs = [
     { name: 'commonName', value: 'Happy Pharmacy Local Root CA' },
     { name: 'organizationName', value: 'Happy Pharmacy Khata' },
     { name: 'countryName', value: 'IN' },
   ];
-  caCert.setSubject(caAttrs);
-  caCert.setIssuer(caAttrs);
-  caCert.setExtensions([
-    { name: 'basicConstraints', cA: true, critical: true },
-    { name: 'keyUsage', keyCertSign: true, cRLSign: true, critical: true },
-    { name: 'subjectKeyIdentifier' },
-  ]);
-  caCert.sign(caKeys.privateKey, forge.md.sha256.create());
+
+  let caCertPem: string;
+  let caKeyPem: string;
+  let caPrivateKeyForge: forge.pki.rsa.PrivateKey;
+  let issuerAttrs = caAttrs;
+
+  if (existing.reusableCa) {
+    // Preserve existing valid Root CA when only the server leaf cert needs regeneration (e.g. LAN IP changed)
+    caCertPem = existing.reusableCa.caCertPem;
+    caKeyPem = existing.reusableCa.caKeyPem;
+    const existingCaForge = forge.pki.certificateFromPem(caCertPem);
+    caPrivateKeyForge = forge.pki.privateKeyFromPem(caKeyPem) as forge.pki.rsa.PrivateKey;
+    issuerAttrs = existingCaForge.subject.attributes.map((a) => ({
+      name: String(a.name || ''),
+      value: String(a.value || ''),
+    }));
+  } else {
+    for (const filePath of [caCertPath, caKeyPath]) {
+      try {
+        if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+      } catch {
+        // atomic write will overwrite
+      }
+    }
+
+    const caKeys = forge.pki.rsa.generateKeyPair(2048);
+    const caCert = forge.pki.createCertificate();
+    caCert.publicKey = caKeys.publicKey;
+    caCert.serialNumber = crypto.randomBytes(8).toString('hex');
+    caCert.validity.notBefore = new Date(now.getTime() - 86400000);
+    caCert.validity.notAfter = new Date(now.getTime() + 10 * 365 * 86400000);
+    caCert.setSubject(caAttrs);
+    caCert.setIssuer(caAttrs);
+    caCert.setExtensions([
+      { name: 'basicConstraints', cA: true, critical: true },
+      { name: 'keyUsage', keyCertSign: true, cRLSign: true, critical: true },
+      { name: 'subjectKeyIdentifier' },
+    ]);
+    caCert.sign(caKeys.privateKey, forge.md.sha256.create());
+
+    caCertPem = forge.pki.certificateToPem(caCert);
+    caKeyPem = forge.pki.privateKeyToPem(caKeys.privateKey);
+    caPrivateKeyForge = caKeys.privateKey;
+
+    writeFileAtomic(caCertPath, caCertPem, 0o644);
+    writeFileAtomic(caKeyPath, caKeyPem, 0o600);
+  }
+
+  for (const filePath of [serverCertPath, serverKeyPath]) {
+    try {
+      if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+    } catch {
+      // atomic write will overwrite
+    }
+  }
 
   const serverKeys = forge.pki.rsa.generateKeyPair(2048);
   const serverCert = forge.pki.createCertificate();
@@ -264,22 +358,19 @@ export function ensureLocalTlsCertificates(certsDir: string): LocalTlsMaterial {
   serverCert.validity.notBefore = new Date(now.getTime() - 86400000);
   serverCert.validity.notAfter = new Date(now.getTime() + 3 * 365 * 86400000);
 
+  const primaryCn = currentLanIps[0] || 'localhost';
   serverCert.setSubject([
-    { name: 'commonName', value: 'happy-pharmacy.local' },
+    { name: 'commonName', value: primaryCn },
     { name: 'organizationName', value: 'Happy Pharmacy Khata' },
   ]);
-  serverCert.setIssuer(caAttrs);
+  serverCert.setIssuer(issuerAttrs);
 
-  const lanIps = detectLanIpv4Addresses();
   const altNames: Array<{ type: number; value?: string; ip?: string }> = [
     { type: 2, value: 'localhost' },
-    { type: 2, value: 'happy-pharmacy.local' },
     { type: 7, ip: '127.0.0.1' },
   ];
-  for (const ip of lanIps) {
-    if (ip !== '127.0.0.1') {
-      altNames.push({ type: 7, ip });
-    }
+  for (const ip of currentLanIps) {
+    altNames.push({ type: 7, ip });
   }
 
   serverCert.setExtensions([
@@ -288,15 +379,11 @@ export function ensureLocalTlsCertificates(certsDir: string): LocalTlsMaterial {
     { name: 'extKeyUsage', serverAuth: true },
     { name: 'subjectAltName', altNames },
   ]);
-  serverCert.sign(caKeys.privateKey, forge.md.sha256.create());
+  serverCert.sign(caPrivateKeyForge, forge.md.sha256.create());
 
-  const caCertPem = forge.pki.certificateToPem(caCert);
-  const caKeyPem = forge.pki.privateKeyToPem(caKeys.privateKey);
   const serverCertPem = forge.pki.certificateToPem(serverCert);
   const serverKeyPem = forge.pki.privateKeyToPem(serverKeys.privateKey);
 
-  writeFileAtomic(caCertPath, caCertPem, 0o644);
-  writeFileAtomic(caKeyPath, caKeyPem, 0o600);
   writeFileAtomic(serverCertPath, serverCertPem, 0o644);
   writeFileAtomic(serverKeyPath, serverKeyPem, 0o600);
 
@@ -305,6 +392,7 @@ export function ensureLocalTlsCertificates(certsDir: string): LocalTlsMaterial {
     caKeyPath,
     serverCertPath,
     serverKeyPath,
+    requiredLanIps: currentLanIps,
   });
   if (!verified.ok) {
     throw new Error(`Failed to verify newly generated local TLS certificates: ${verified.reason}`);
@@ -317,6 +405,8 @@ export function ensureLocalTlsCertificates(certsDir: string): LocalTlsMaterial {
     spkiSha256Pin: verified.spkiSha256Pin,
     visualFingerprintHex: verified.visualFingerprintHex,
     certFingerprintSha256: verified.certFingerprintSha256,
+    sanIps: verified.sanIps,
+    validToIso: verified.validToIso,
     regenerated: true,
     regenerationReason: existing.reason,
   };
@@ -326,7 +416,8 @@ export class SecurityManager {
   private readonly desktopOperatorToken: string;
   private readonly desktopOperatorTokenHash: string;
   public readonly desktopId: string;
-  public readonly tlsMaterial: LocalTlsMaterial;
+  public tlsMaterial: LocalTlsMaterial;
+  private tlsUpdateListener: ((material: LocalTlsMaterial) => void) | null = null;
 
   constructor(
     private readonly db: KhataDatabase,
@@ -337,6 +428,34 @@ export class SecurityManager {
     this.desktopOperatorTokenHash = hashSecret(this.desktopOperatorToken);
     this.desktopId = db.getOrCreateDesktopId();
     this.tlsMaterial = ensureLocalTlsCertificates(config.certsDir);
+  }
+
+  /**
+   * Registers a callback invoked whenever the server TLS certificate is regenerated at runtime
+   * (for example, after a laptop Wi-Fi DHCP IP change) so the live HTTPS listener reloads cleanly.
+   */
+  public setTlsUpdateListener(listener: ((material: LocalTlsMaterial) => void) | null): void {
+    this.tlsUpdateListener = listener;
+  }
+
+  /**
+   * Ensures the active server certificate covers the provided (or currently detected) private LAN IPv4s.
+   * If a LAN IP change requires server cert regeneration, notifies the live HTTPS listener immediately.
+   */
+  public refreshTlsMaterialForLanIps(lanIps?: string[]): LocalTlsMaterial {
+    const targetIps = (lanIps ?? detectLanIpv4Addresses()).filter(isPrivateLanIpv4);
+    const sanSet = new Set(this.tlsMaterial.sanIps);
+    const missing = targetIps.filter((ip) => !sanSet.has(ip));
+    if (missing.length === 0) {
+      return this.tlsMaterial;
+    }
+
+    const updated = ensureLocalTlsCertificates(this.config.certsDir, targetIps);
+    this.tlsMaterial = updated;
+    if (this.tlsUpdateListener) {
+      this.tlsUpdateListener(updated);
+    }
+    return updated;
   }
 
   public getDesktopDisplayName(): string {
@@ -421,8 +540,35 @@ export class SecurityManager {
   /**
    * Generates a single-use 6-digit pairing code and an Android-compatible PairingQrPayload JSON.
    * Schema matches `com.example.data.remote.PairingQrPayload` (v=1, desktopId, serviceName, urls, code, pin, exp).
+   * Strictly emits detected private RFC-1918 LAN IPv4 HTTPS URLs only — never `.local`, `localhost`, `127.0.0.1`, or public IPs.
    */
   public async createPairingSession(lanIpsOverride?: string[]): Promise<PairingSessionResponse> {
+    const httpsPort = this.config.httpsPort;
+
+    if (!this.config.enableLocalHttps) {
+      throw Object.assign(
+        new Error(
+          `Local HTTPS listener is disabled (ENABLE_LOCAL_HTTPS=false). Enable HTTPS on port ${httpsPort} before generating an Android pairing QR code.`,
+        ),
+        { status: 503, code: 'HTTPS_REQUIRED' },
+      );
+    }
+
+    const candidateIps = lanIpsOverride ?? detectLanIpv4Addresses();
+    const validLanIps = Array.from(new Set(candidateIps.map((ip) => ip.trim()).filter(isPrivateLanIpv4)));
+
+    if (validLanIps.length === 0) {
+      throw Object.assign(
+        new Error(
+          'No reachable private Wi-Fi or Ethernet LAN IPv4 address was detected on this computer. Connect to your pharmacy Wi-Fi network (or set HOST_LAN_IP to your laptop LAN IPv4) before generating a pairing QR code.',
+        ),
+        { status: 422, code: 'NO_LAN_IP' },
+      );
+    }
+
+    // Ensure the active HTTPS certificate SANs cover all detected LAN IPs and hot-reload HTTPS if needed
+    const activeTls = this.refreshTlsMaterialForLanIps(validLanIps);
+
     const code = String(crypto.randomInt(100000, 1000000));
     const secretHash = hashSecret(code);
     const nowMs = Date.now();
@@ -438,23 +584,7 @@ export class SecurityManager {
       ).run(code, secretHash, expiresAt, nowIso);
     });
 
-    const lanIps = lanIpsOverride ?? detectLanIpv4Addresses();
-    const httpsPort = this.config.httpsPort;
-
-    // Android PrivateLanGuard strictly enforces https:// and private RFC-1918 LAN IPs or .local mDNS.
-    // Never emit localhost / 127.0.0.1 or cleartext http:// inside the Android QR payload.
-    const urls: string[] = lanIps.map((ip) => `https://${ip}:${httpsPort}`);
-    urls.push(`https://happy-pharmacy.local:${httpsPort}`);
-
-    let lanWarning: string | null = null;
-    if (!this.config.enableLocalHttps) {
-      lanWarning =
-        'Local HTTPS listener is disabled (ENABLE_LOCAL_HTTPS=false). Enable HTTPS on port ' +
-        `${httpsPort} so the Android app can connect with certificate pinning.`;
-    } else if (lanIps.length === 0) {
-      lanWarning =
-        'No private Wi-Fi/Ethernet LAN IPv4 address was detected on this computer. Connect to your pharmacy Wi-Fi (or set HOST_LAN_IP) and regenerate the QR code.';
-    }
+    const urls: string[] = validLanIps.map((ip) => `https://${ip}:${httpsPort}`);
 
     const qrPayload: PairingQrPayload = {
       v: 1,
@@ -462,7 +592,7 @@ export class SecurityManager {
       serviceName: 'HappyPharmacyDesktop',
       urls,
       code,
-      pin: this.tlsMaterial.spkiSha256Pin,
+      pin: activeTls.spkiSha256Pin,
       exp: expMs,
     };
 
@@ -478,8 +608,8 @@ export class SecurityManager {
       expires_at: expiresAt,
       qr_data_url: qrDataUrl,
       qr_payload: qrPayload,
-      visual_fingerprint: this.tlsMaterial.visualFingerprintHex,
-      lan_warning: lanWarning,
+      visual_fingerprint: activeTls.visualFingerprintHex,
+      lan_warning: null,
     };
   }
 

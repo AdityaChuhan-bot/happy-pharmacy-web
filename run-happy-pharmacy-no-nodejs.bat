@@ -162,12 +162,15 @@ if not exist "%APP_DIR%\node_modules\.bin\tsx.cmd" set "NEED_INSTALL=1"
 if not exist "%APP_DIR%\node_modules\vite\package.json" set "NEED_INSTALL=1"
 if not exist "%APP_DIR%\node_modules\express\package.json" set "NEED_INSTALL=1"
 if not exist "%APP_DIR%\node_modules\node-forge\package.json" set "NEED_INSTALL=1"
+if not exist "%APP_DIR%\node_modules\@rolldown\binding-win32-x64-msvc\package.json" set "NEED_INSTALL=1"
+if not exist "%APP_DIR%\node_modules\@tailwindcss\oxide-win32-x64-msvc\package.json" set "NEED_INSTALL=1"
+if not exist "%APP_DIR%\node_modules\@esbuild\win32-x64\package.json" set "NEED_INSTALL=1"
 
 if "%NEED_INSTALL%"=="1" (
     echo [3/4] Installing project dependencies ^(first run or updated package.json^)...
-    echo       Running: npm install --no-audit --no-fund
+    echo       Running: npm install --no-audit --no-fund --include=optional
     echo.
-    call "%NPM_CMD%" install --no-audit --no-fund
+    call "%NPM_CMD%" install --no-audit --no-fund --include=optional
     if errorlevel 1 (
         echo.
         echo [ERROR] Dependency installation failed!
@@ -178,6 +181,16 @@ if "%NEED_INSTALL%"=="1" (
         echo.
         pause
         exit /b 1
+    )
+    if not exist "%APP_DIR%\node_modules\@rolldown\binding-win32-x64-msvc\package.json" (
+        echo [3/4] Refreshing Windows optional bindings ^(npm optional-deps workaround^)...
+        if exist "%APP_DIR%\package-lock.json" del /f /q "%APP_DIR%\package-lock.json" >nul 2>&1
+        call "%NPM_CMD%" install --no-audit --no-fund --include=optional
+        if errorlevel 1 (
+            echo [ERROR] Could not install Windows optional bindings.
+            pause
+            exit /b 1
+        )
     )
     >"%APP_DIR%\node_modules\.hpk-install-ok" echo installed
     echo [3/4] Dependencies installed cleanly.
@@ -194,6 +207,7 @@ set "ENABLE_LOCAL_HTTPS=true"
 set "ENFORCE_LAN_ONLY=true"
 set "DATA_DIR=%APP_DIR%\data"
 set "NODE_OPTIONS=--no-warnings=ExperimentalWarning"
+set "OPEN_BROWSER_ON_READY=true"
 
 echo.
 echo [4/4] Starting Happy Pharmacy Khata local server...
@@ -206,10 +220,6 @@ echo       so your Android phone on the same Wi-Fi can connect to this laptop.
 echo       Keep this window open while using the app. Press Ctrl+C to stop safely.
 echo ============================================================================
 echo.
-
-set "HPK_HEALTH_URL=http://127.0.0.1:%PORT%/api/v1/health"
-set "HPK_OPEN_URL=http://127.0.0.1:%PORT%"
-start "" /min powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$deadline = (Get-Date).AddSeconds(60); while ((Get-Date) -lt $deadline) { try { $r = Invoke-WebRequest -Uri $env:HPK_HEALTH_URL -UseBasicParsing -TimeoutSec 2; if ($r.StatusCode -eq 200) { Start-Process $env:HPK_OPEN_URL; break } } catch {} Start-Sleep -Milliseconds 500 }"
 
 call "%NPM_CMD%" run dev
 set "SERVER_EXIT=%ERRORLEVEL%"

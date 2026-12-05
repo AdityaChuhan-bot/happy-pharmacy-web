@@ -134,9 +134,11 @@ test('pairing code is single-use and produces valid TLS SPKI pin', async () => {
   const { db, security, events } = buildKhataApp(dir, { seedIfEmpty: false });
 
   try {
-    const session = await security.createPairingSession();
+    const session = await security.createPairingSession(['192.168.1.42']);
     assert.match(session.code, /^\d{6}$/);
     assert.equal(session.qr_payload.v, 1);
+    assert.deepEqual(session.qr_payload.urls, ['https://192.168.1.42:8443']);
+    assert.equal(session.qr_payload.urls.some((u) => u.includes('.local')), false);
     assert.match(session.qr_payload.pin, /^sha256\/[A-Za-z0-9+/=]+$/);
 
     const claimed = security.claimPairingCode({ code: session.code, deviceName: 'Counter Pixel' });
@@ -341,7 +343,7 @@ test('createInvoice atomically creates a new customer when absent and auto-picks
   }
 });
 
-test('TLS certificate loader automatically recovers from zero-byte and corrupted PEM files while preserving valid SPKI pins', async () => {
+test('TLS certificate loader recovers from corrupted PEMs and updates LAN IP SANs while preserving Root CA', async () => {
   const { ensureLocalTlsCertificates } = await import('./security');
   const dir = makeTempDir('hpk-certs-');
 
@@ -356,84 +358,178 @@ test('TLS certificate loader automatically recovers from zero-byte and corrupted
       fs.writeFileSync(path.join(dir, filename), '');
     }
 
-    const recoveredFromEmpty = ensureLocalTlsCertificates(dir);
+    const recoveredFromEmpty = ensureLocalTlsCertificates(dir, ['192.168.1.42']);
     assert.equal(recoveredFromEmpty.regenerated, true);
     assert.match(recoveredFromEmpty.regenerationReason || '', /empty|0-byte/i);
     assert.match(recoveredFromEmpty.spkiSha256Pin, /^sha256\/[A-Za-z0-9+/]{43}=$/);
     assert.match(recoveredFromEmpty.visualFingerprintHex, /^([0-9A-F]{4} ){15}[0-9A-F]{4}$/);
+    assert.equal(recoveredFromEmpty.sanIps.includes('192.168.1.42'), true);
+    assert.equal(recoveredFromEmpty.serverCertPem.includes('happy-pharmacy.local'), false);
 
-    // 2. Subsequent load must reuse existing valid certs and preserve identical SPKI pin
-    const reused = ensureLocalTlsCertificates(dir);
+    // 2. Subsequent load with the same LAN IP must reuse existing valid certs and preserve identical SPKI pin
+    const reused = ensureLocalTlsCertificates(dir, ['192.168.1.42']);
     assert.equal(reused.regenerated, false);
     assert.equal(reused.spkiSha256Pin, recoveredFromEmpty.spkiSha256Pin);
     assert.equal(reused.visualFingerprintHex, recoveredFromEmpty.visualFingerprintHex);
 
-    // 3. Simulate corrupted/truncated PEM content -> must auto-regenerate cleanly
+    // 3. When the laptop's Wi-Fi DHCP LAN IP changes, leaf server cert must regenerate with new IP SAN while preserving Root CA
+    const updatedForNewIp = ensureLocalTlsCertificates(dir, ['192.168.1.99']);
+    assert.equal(updatedForNewIp.regenerated, true);
+    assert.match(updatedForNewIp.regenerationReason || '', /SAN list does not include current LAN IP/i);
+    assert.equal(updatedForNewIp.sanIps.includes('192.168.1.99'), true);
+    assert.equal(updatedForNewIp.caCertPem, recoveredFromEmpty.caCertPem);
+    assert.notEqual(updatedForNewIp.spkiSha256Pin, recoveredFromEmpty.spkiSha256Pin);
+
+    // 4. Simulate corrupted/truncated PEM content -> must auto-regenerate cleanly
     fs.writeFileSync(path.join(dir, 'server.crt'), '-----BEGIN CERTIFICATE-----\nCORRUPTED\n-----END CERTIFICATE-----\n');
-    const recoveredFromCorrupt = ensureLocalTlsCertificates(dir);
+    const recoveredFromCorrupt = ensureLocalTlsCertificates(dir, ['192.168.1.99']);
     assert.equal(recoveredFromCorrupt.regenerated, true);
     assert.match(recoveredFromCorrupt.spkiSha256Pin, /^sha256\/[A-Za-z0-9+/]{43}=$/);
-    assert.notEqual(recoveredFromCorrupt.spkiSha256Pin, recoveredFromEmpty.spkiSha256Pin);
+    assert.equal(recoveredFromCorrupt.caCertPem, recoveredFromEmpty.caCertPem);
+    assert.notEqual(recoveredFromCorrupt.spkiSha256Pin, updatedForNewIp.spkiSha256Pin);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('Android QR pairing payload contract, LAN IP ranking, /api/v1/pair/claim handshake, and restart persistence', async () => {
+test('Android QR pairing payload contract, LAN IP filtering, NO_LAN_IP refusal, live HTTPS SPKI pin reload, and restart persistence', async () => {
   const { detectLanIpv4Addresses } = await import('./config');
+  const crypto = await import('node:crypto');
   const http = await import('node:http');
+  const https = await import('node:https');
+  const tls = await import('node:tls');
   const dir = makeTempDir('hpk-pair-');
 
-  // Verify LAN IP ranking puts real Wi-Fi ahead of WSL/Hyper-V/VirtualBox and drops loopback/APIPA
-  const rankedIps = detectLanIpv4Addresses(
-    {
-      Loopback: [{ address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: true, cidr: '127.0.0.1/8' }],
-      'vEthernet (WSL)': [{ address: '172.24.16.1', netmask: '255.255.240.0', family: 'IPv4', mac: '00:15:5d:00:00:01', internal: false, cidr: '172.24.16.1/20' }],
-      'VirtualBox Host-Only': [{ address: '192.168.56.1', netmask: '255.255.255.0', family: 'IPv4', mac: '0a:00:27:00:00:00', internal: false, cidr: '192.168.56.1/24' }],
-      'Link-Local': [{ address: '169.254.44.55', netmask: '255.255.0.0', family: 'IPv4', mac: 'aa:bb:cc:dd:ee:ff', internal: false, cidr: '169.254.44.55/16' }],
-      'Wi-Fi': [{ address: '192.168.1.42', netmask: '255.255.255.0', family: 'IPv4', mac: '11:22:33:44:55:66', internal: false, cidr: '192.168.1.42/24' }],
-    },
-    '',
-  );
-  assert.equal(rankedIps[0], '192.168.1.42');
-  assert.equal(rankedIps.includes('127.0.0.1'), false);
-  assert.equal(rankedIps.includes('169.254.44.55'), false);
+  // 1. Verify LAN IP detection excludes virtual/VPN/loopback/APIPA/public adapters and ranks physical Wi-Fi ahead of Ethernet
+  const mockIfaces = {
+    Loopback: [{ address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4' as const, mac: '00:00:00:00:00:00', internal: true, cidr: '127.0.0.1/8' }],
+    'vEthernet (WSL)': [{ address: '172.24.16.1', netmask: '255.255.240.0', family: 'IPv4' as const, mac: '00:15:5d:00:00:01', internal: false, cidr: '172.24.16.1/20' }],
+    'VirtualBox Host-Only': [{ address: '192.168.56.1', netmask: '255.255.255.0', family: 'IPv4' as const, mac: '0a:00:27:00:00:00', internal: false, cidr: '192.168.56.1/24' }],
+    'VMware Network Adapter VMnet8': [{ address: '192.168.122.1', netmask: '255.255.255.0', family: 'IPv4' as const, mac: '00:50:56:c0:00:08', internal: false, cidr: '192.168.122.1/24' }],
+    'WireGuard Tunnel': [{ address: '10.66.0.2', netmask: '255.255.255.0', family: 'IPv4' as const, mac: '00:00:00:00:00:01', internal: false, cidr: '10.66.0.2/24' }],
+    'Local Area Connection* 11 (Wi-Fi Direct)': [{ address: '192.168.137.1', netmask: '255.255.255.0', family: 'IPv4' as const, mac: 'aa:bb:cc:dd:ee:01', internal: false, cidr: '192.168.137.1/24' }],
+    'Link-Local': [{ address: '169.254.44.55', netmask: '255.255.0.0', family: 'IPv4' as const, mac: 'aa:bb:cc:dd:ee:ff', internal: false, cidr: '169.254.44.55/16' }],
+    'Public WAN': [{ address: '8.8.8.8', netmask: '255.255.255.0', family: 'IPv4' as const, mac: 'aa:bb:cc:dd:ee:02', internal: false, cidr: '8.8.8.8/24' }],
+    Ethernet: [{ address: '10.0.0.15', netmask: '255.255.255.0', family: 'IPv4' as const, mac: '11:22:33:44:55:00', internal: false, cidr: '10.0.0.15/24' }],
+    'Wi-Fi': [{ address: '192.168.1.42', netmask: '255.255.255.0', family: 'IPv4' as const, mac: '11:22:33:44:55:66', internal: false, cidr: '192.168.1.42/24' }],
+  };
+  const rankedIps = detectLanIpv4Addresses(mockIfaces, '');
+  assert.deepEqual(rankedIps, ['192.168.1.42', '10.0.0.15']);
+
+  // Valid RFC-1918 HOST_LAN_IP override is prioritized first; invalid/public/loopback overrides are ignored
+  assert.equal(detectLanIpv4Addresses(mockIfaces, '192.168.1.77')[0], '192.168.1.77');
+  assert.deepEqual(detectLanIpv4Addresses(mockIfaces, '127.0.0.1'), ['192.168.1.42', '10.0.0.15']);
+  assert.deepEqual(detectLanIpv4Addresses(mockIfaces, '8.8.8.8'), ['192.168.1.42', '10.0.0.15']);
+  assert.deepEqual(detectLanIpv4Addresses(mockIfaces, 'happy-pharmacy.local'), ['192.168.1.42', '10.0.0.15']);
 
   const firstInstance = buildKhataApp(dir, { seedIfEmpty: false });
-  const server = http.createServer(firstInstance.app);
+  const httpServer = http.createServer(firstInstance.app);
+  const httpsServer = https.createServer(
+    {
+      cert: firstInstance.security.tlsMaterial.serverCertPem,
+      key: firstInstance.security.tlsMaterial.serverKeyPem,
+    },
+    firstInstance.app,
+  );
+  firstInstance.security.setTlsUpdateListener((material) => {
+    httpsServer.setSecureContext({ cert: material.serverCertPem, key: material.serverKeyPem });
+  });
+
+  const inspectLiveTlsPeer = (port: number) =>
+    new Promise<{ spkiPin: string; subjectAltName: string }>((resolve, reject) => {
+      const socket = tls.connect(
+        {
+          host: '127.0.0.1',
+          port,
+          rejectUnauthorized: false,
+        },
+        () => {
+          try {
+            const peerCert = socket.getPeerX509Certificate();
+            if (!peerCert) {
+              socket.destroy();
+              reject(new Error('No peer X509Certificate returned by HTTPS listener'));
+              return;
+            }
+            const spkiDer = peerCert.publicKey.export({ type: 'spki', format: 'der' });
+            const spkiPin = `sha256/${crypto.createHash('sha256').update(spkiDer).digest('base64')}`;
+            const subjectAltName = peerCert.subjectAltName || '';
+            socket.end();
+            resolve({ spkiPin, subjectAltName });
+          } catch (err) {
+            socket.destroy();
+            reject(err);
+          }
+        },
+      );
+      socket.on('error', reject);
+    });
 
   try {
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-    const address = server.address();
-    assert.ok(address && typeof address === 'object');
-    const baseUrl = `http://127.0.0.1:${address.port}`;
+    await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+    await new Promise<void>((resolve) => httpsServer.listen(0, '127.0.0.1', resolve));
+    const httpAddress = httpServer.address();
+    const httpsAddress = httpsServer.address();
+    assert.ok(httpAddress && typeof httpAddress === 'object');
+    assert.ok(httpsAddress && typeof httpsAddress === 'object');
+    const baseUrl = `http://127.0.0.1:${httpAddress.port}`;
 
-    // Verify GET /api/v1/health returns exact Android HealthResponseDto fields
+    // 2. When no valid private LAN IPv4 exists, createPairingSession must refuse with NO_LAN_IP (never emit .local)
+    await assert.rejects(
+      () => firstInstance.security.createPairingSession([]),
+      (err: unknown) => {
+        const httpErr = err as { code?: string; status?: number };
+        return httpErr?.code === 'NO_LAN_IP' && httpErr?.status === 422;
+      },
+    );
+
+    // 3. Verify createPairingSession emits exact Android PairingQrPayload using ONLY private LAN IPv4 HTTPS URLs
+    const session = await firstInstance.security.createPairingSession(['192.168.1.42', '10.0.0.15']);
+    assert.equal(session.qr_payload.v, 1);
+    assert.equal(session.qr_payload.desktopId, firstInstance.security.desktopId);
+    assert.equal(session.qr_payload.serviceName, 'HappyPharmacyDesktop');
+    assert.deepEqual(session.qr_payload.urls, [
+      `https://192.168.1.42:${firstInstance.config.httpsPort}`,
+      `https://10.0.0.15:${firstInstance.config.httpsPort}`,
+    ]);
+    assert.match(session.qr_payload.code, /^\d{6}$/);
+    assert.equal(session.qr_payload.pin, firstInstance.security.tlsMaterial.spkiSha256Pin);
+    assert.equal(typeof session.qr_payload.exp, 'number');
+    assert.ok(session.qr_payload.exp > Date.now());
+    assert.equal(
+      session.qr_payload.urls.some(
+        (u) => u.includes('.local') || u.includes('127.0.0.1') || u.includes('localhost') || u.startsWith('http://'),
+      ),
+      false,
+    );
+
+    // 4. Verify live HTTPS listener serves a leaf certificate whose SPKI pin and SANs match the QR payload
+    const liveTls1 = await inspectLiveTlsPeer(httpsAddress.port);
+    assert.equal(liveTls1.spkiPin, session.qr_payload.pin);
+    assert.equal(liveTls1.subjectAltName.includes('IP Address:192.168.1.42'), true);
+    assert.equal(liveTls1.subjectAltName.includes('IP Address:10.0.0.15'), true);
+    assert.equal(liveTls1.subjectAltName.includes('happy-pharmacy.local'), false);
+
+    // 5. Verify GET /api/v1/health returns exact Android HealthResponseDto fields and matching certPinSha256
     const healthRes = await fetch(`${baseUrl}/api/v1/health`);
     assert.equal(healthRes.status, 200);
     const health = (await healthRes.json()) as Record<string, unknown>;
     assert.equal(health.service, 'HappyPharmacyDesktop');
     assert.equal(health.apiVersion, 1);
     assert.equal(health.desktopId, firstInstance.security.desktopId);
-    assert.equal(health.certPinSha256, firstInstance.security.tlsMaterial.spkiSha256Pin);
+    assert.equal(health.certPinSha256, session.qr_payload.pin);
     assert.equal(typeof health.serverTimeMs, 'number');
 
-    // Verify createPairingSession emits exact Android PairingQrPayload (v=1, desktopId, serviceName, urls, code, pin, exp)
-    const session = await firstInstance.security.createPairingSession(['192.168.1.42']);
-    assert.equal(session.qr_payload.v, 1);
-    assert.equal(session.qr_payload.desktopId, firstInstance.security.desktopId);
-    assert.equal(session.qr_payload.serviceName, 'HappyPharmacyDesktop');
-    assert.deepEqual(session.qr_payload.urls, [
-      `https://192.168.1.42:${firstInstance.config.httpsPort}`,
-      `https://happy-pharmacy.local:${firstInstance.config.httpsPort}`,
+    // 6. Simulate laptop DHCP LAN IP change -> cert refreshes SANs and live HTTPS listener hot-reloads to serve matching pin
+    const sessionAfterIpChange = await firstInstance.security.createPairingSession(['192.168.1.99']);
+    assert.deepEqual(sessionAfterIpChange.qr_payload.urls, [
+      `https://192.168.1.99:${firstInstance.config.httpsPort}`,
     ]);
-    assert.match(session.qr_payload.code, /^\d{6}$/);
-    assert.equal(session.qr_payload.pin, firstInstance.security.tlsMaterial.spkiSha256Pin);
-    assert.equal(typeof session.qr_payload.exp, 'number');
-    assert.ok(session.qr_payload.exp > Date.now());
-    assert.equal(session.qr_payload.urls.some((u) => u.includes('127.0.0.1') || u.includes('localhost') || u.startsWith('http://')), false);
+    const liveTls2 = await inspectLiveTlsPeer(httpsAddress.port);
+    assert.equal(liveTls2.spkiPin, sessionAfterIpChange.qr_payload.pin);
+    assert.equal(liveTls2.subjectAltName.includes('IP Address:192.168.1.99'), true);
 
-    // Verify Android POST /api/v1/pair/claim handshake
+    // 7. Verify Android POST /api/v1/pair/claim handshake using the latest pairing code
     const claimRes = await fetch(`${baseUrl}/api/v1/pair/claim`, {
       method: 'POST',
       headers: {
@@ -441,7 +537,7 @@ test('Android QR pairing payload contract, LAN IP ranking, /api/v1/pair/claim ha
         'Idempotency-Key': 'android-claim-1',
       },
       body: JSON.stringify({
-        pairingCode: session.qr_payload.code,
+        pairingCode: sessionAfterIpChange.qr_payload.code,
         androidDeviceId: 'android-device-uuid-1',
         deviceName: 'Samsung Galaxy A54',
         appVersion: '1.0',
@@ -451,7 +547,7 @@ test('Android QR pairing payload contract, LAN IP ranking, /api/v1/pair/claim ha
     const claimBody = (await claimRes.json()) as Record<string, unknown>;
     assert.equal(typeof claimBody.deviceToken, 'string');
     assert.equal(claimBody.desktopId, firstInstance.security.desktopId);
-    assert.equal(claimBody.certPinSha256, firstInstance.security.tlsMaterial.spkiSha256Pin);
+    assert.equal(claimBody.certPinSha256, sessionAfterIpChange.qr_payload.pin);
     assert.equal(typeof claimBody.tokenIssuedAtMs, 'number');
     assert.equal(typeof claimBody.currentCursor, 'number');
 
@@ -463,7 +559,7 @@ test('Android QR pairing payload contract, LAN IP ranking, /api/v1/pair/claim ha
         'Idempotency-Key': 'android-claim-2',
       },
       body: JSON.stringify({
-        pairingCode: session.qr_payload.code,
+        pairingCode: sessionAfterIpChange.qr_payload.code,
         androidDeviceId: 'android-device-uuid-2',
         deviceName: 'Other Phone',
         appVersion: '1.0',
@@ -485,7 +581,7 @@ test('Android QR pairing payload contract, LAN IP ranking, /api/v1/pair/claim ha
     const rotateBody = (await rotateRes.json()) as { deviceToken: string; tokenIssuedAtMs: number };
     assert.ok(rotateBody.deviceToken && rotateBody.deviceToken !== claimBody.deviceToken);
 
-    // Create customer before simulated restart to verify SQLite persistence
+    // 8. Create customer before simulated restart to verify SQLite persistence
     firstInstance.ledger.createAccount(
       { account_type: 'CUSTOMER', name: 'Persistent Customer', phone: '9829000111' },
       'desktop-web',
@@ -493,7 +589,8 @@ test('Android QR pairing payload contract, LAN IP ranking, /api/v1/pair/claim ha
     const savedDesktopId = firstInstance.security.desktopId;
     const savedPin = firstInstance.security.tlsMaterial.spkiSha256Pin;
 
-    server.close();
+    httpServer.close();
+    httpsServer.close();
     firstInstance.events.destroy();
     firstInstance.db.close();
 
@@ -512,7 +609,12 @@ test('Android QR pairing payload contract, LAN IP ranking, /api/v1/pair/claim ha
     }
   } finally {
     try {
-      server.close();
+      httpServer.close();
+    } catch {
+      // already closed
+    }
+    try {
+      httpsServer.close();
     } catch {
       // already closed
     }
@@ -525,5 +627,6 @@ test('Android QR pairing payload contract, LAN IP ranking, /api/v1/pair/claim ha
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
 
 

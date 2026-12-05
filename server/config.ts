@@ -75,16 +75,24 @@ export function isPrivateLanIpv4(ip: string): boolean {
   return false;
 }
 
-interface CandidateInterface {
+export interface DetectedLanInterface {
   name: string;
   address: string;
   score: number;
+  isOverride: boolean;
 }
 
 const VIRTUAL_ADAPTER_PATTERN =
-  /vethernet|wsl|hyper-v|vmware|virtualbox|vbox|docker|br-|veth|tailscale|zerotier|hamachi|bluetooth|loopback|nordlynx|wireguard|wg\d|utun|tun\d|tap\d|npcap/i;
+  /vethernet|wsl|hyper-v|vmware|virtualbox|vbox|docker|br-|veth|tailscale|zerotier|hamachi|bluetooth|loopback|nordlynx|wireguard|wg\d|utun|tun\d|tap\d|npcap|local area connection\*|wi-?fi direct|teredo|isatap|anyconnect|cisco|fortinet|openvpn|proton|mullvad|cloudflare|warp|radmin|virtual|pseudo/i;
 const PHYSICAL_WIFI_PATTERN = /wi-?fi|wireless|wlan|wlp/i;
 const PHYSICAL_ETHERNET_PATTERN = /ethernet|eth\d|en\d|enp/i;
+
+export function isVirtualLanAdapter(ifaceName: string, address: string): boolean {
+  if (VIRTUAL_ADAPTER_PATTERN.test(ifaceName)) return true;
+  // Common VirtualBox host-only subnet (192.168.56.x)
+  if (address.startsWith('192.168.56.')) return true;
+  return false;
+}
 
 export function scoreLanInterface(ifaceName: string, address: string): number {
   let score = 0;
@@ -97,14 +105,7 @@ export function scoreLanInterface(ifaceName: string, address: string): number {
     score += 15;
   }
 
-  // Common VirtualBox host-only subnet
-  if (address.startsWith('192.168.56.')) {
-    score -= 60;
-  }
-
-  if (VIRTUAL_ADAPTER_PATTERN.test(ifaceName)) {
-    score -= 100;
-  } else if (PHYSICAL_WIFI_PATTERN.test(ifaceName)) {
+  if (PHYSICAL_WIFI_PATTERN.test(ifaceName)) {
     score += 50;
   } else if (PHYSICAL_ETHERNET_PATTERN.test(ifaceName)) {
     score += 35;
@@ -114,21 +115,27 @@ export function scoreLanInterface(ifaceName: string, address: string): number {
 }
 
 /**
- * Returns reachable RFC-1918 private LAN IPv4 addresses sorted with real Wi-Fi/Ethernet adapters first.
- * Never returns loopback (127.0.0.1) or APIPA (169.254.x.x).
- * Honors optional HOST_LAN_IP env override when explicitly set to a valid private LAN IPv4.
+ * Returns reachable physical Wi-Fi/Ethernet RFC-1918 private LAN IPv4 interfaces sorted best-first.
+ * Excludes loopback (127.*), APIPA (169.254.*), public IPs, disconnected adapters, and virtual/VPN interfaces.
+ * Honors optional HOST_LAN_IP env override only when it is a valid private RFC-1918 IPv4 address.
  */
-export function detectLanIpv4Addresses(
+export function detectLanInterfaces(
   interfacesOverride?: NodeJS.Dict<os.NetworkInterfaceInfo[]>,
   hostLanIpOverride?: string,
-): string[] {
+): DetectedLanInterface[] {
   const overrideIp = (hostLanIpOverride ?? process.env.HOST_LAN_IP ?? '').trim();
-  const candidates: CandidateInterface[] = [];
+  const candidates: DetectedLanInterface[] = [];
   const seen = new Set<string>();
 
-  if (overrideIp && isPrivateLanIpv4(overrideIp)) {
-    candidates.push({ name: 'HOST_LAN_IP', address: overrideIp, score: 1000 });
-    seen.add(overrideIp);
+  if (overrideIp) {
+    if (isPrivateLanIpv4(overrideIp)) {
+      candidates.push({ name: 'HOST_LAN_IP', address: overrideIp, score: 1000, isOverride: true });
+      seen.add(overrideIp);
+    } else {
+      console.warn(
+        `[Happy Pharmacy Khata] Ignoring invalid HOST_LAN_IP="${overrideIp}". Must be a private RFC-1918 IPv4 address (192.168.x.x, 10.x.x.x, or 172.16-31.x.x).`,
+      );
+    }
   }
 
   const interfaces = interfacesOverride ?? os.networkInterfaces();
@@ -136,19 +143,33 @@ export function detectLanIpv4Addresses(
     if (!ifaceList) continue;
     for (const addr of ifaceList) {
       if (addr.family !== 'IPv4' || addr.internal) continue;
+      if (!addr.address || addr.address === '0.0.0.0' || addr.netmask === '0.0.0.0') continue;
       if (!isPrivateLanIpv4(addr.address)) continue;
+      if (isVirtualLanAdapter(ifaceName, addr.address)) continue;
       if (seen.has(addr.address)) continue;
       seen.add(addr.address);
       candidates.push({
         name: ifaceName,
         address: addr.address,
         score: scoreLanInterface(ifaceName, addr.address),
+        isOverride: false,
       });
     }
   }
 
   candidates.sort((a, b) => b.score - a.score || a.address.localeCompare(b.address));
-  return candidates.map((c) => c.address);
+  return candidates;
+}
+
+/**
+ * Returns reachable RFC-1918 private LAN IPv4 addresses sorted with real Wi-Fi/Ethernet adapters first.
+ * Never returns loopback (127.0.0.1), APIPA (169.254.x.x), public IPs, or virtual adapter IPs.
+ */
+export function detectLanIpv4Addresses(
+  interfacesOverride?: NodeJS.Dict<os.NetworkInterfaceInfo[]>,
+  hostLanIpOverride?: string,
+): string[] {
+  return detectLanInterfaces(interfacesOverride, hostLanIpOverride).map((c) => c.address);
 }
 
 export function isPrivateOrLoopbackIp(rawIp: string | undefined): boolean {

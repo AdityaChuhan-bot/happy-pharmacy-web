@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
@@ -73,11 +74,25 @@ async function startServer() {
 
   const httpServer = http.createServer(app);
   httpServer.listen(config.port, '0.0.0.0', () => {
-    console.log(`[Happy Pharmacy Khata] Desktop Web UI listening on http://127.0.0.1:${config.port}`);
+    const localUrl = `http://127.0.0.1:${config.port}`;
+    console.log(`[Happy Pharmacy Khata] Desktop Web UI listening on ${localUrl}`);
     console.log(`[Happy Pharmacy Khata] SQLite database stored at ${config.dbPath}`);
     console.log(`[Happy Pharmacy Khata] Desktop ID: ${security.desktopId}`);
     console.log(`[Happy Pharmacy Khata] TLS SPKI Pin: ${security.tlsMaterial.spkiSha256Pin}`);
     console.log(`[Happy Pharmacy Khata] Visual Fingerprint: ${security.tlsMaterial.visualFingerprintHex}`);
+
+    if (process.env.OPEN_BROWSER_ON_READY === 'true' && process.platform === 'win32') {
+      try {
+        const child = spawn('cmd', ['/c', 'start', '', localUrl], {
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: true,
+        });
+        child.unref();
+      } catch {
+        // Non-fatal: operator can still open localUrl manually
+      }
+    }
   });
 
   let httpsServer: https.Server | null = null;
@@ -89,6 +104,19 @@ async function startServer() {
       },
       app,
     );
+    security.setTlsUpdateListener((updatedTls) => {
+      try {
+        httpsServer?.setSecureContext({
+          cert: updatedTls.serverCertPem,
+          key: updatedTls.serverKeyPem,
+        });
+        console.log(
+          `[Happy Pharmacy Khata] Live HTTPS listener reloaded with updated SAN certificate (IPs: ${updatedTls.sanIps.join(', ')}) · New SPKI Pin: ${updatedTls.spkiSha256Pin}`,
+        );
+      } catch (err) {
+        console.error('[Happy Pharmacy Khata] Failed to reload HTTPS TLS context:', err);
+      }
+    });
     httpsServer.on('error', (err: NodeJS.ErrnoException) => {
       console.error(
         `[Happy Pharmacy Khata] Local HTTPS listener error on port ${config.httpsPort}: ${err.message}`,
@@ -96,7 +124,9 @@ async function startServer() {
     });
     httpsServer.listen(config.httpsPort, '0.0.0.0', () => {
       const lanIps = detectLanIpv4Addresses();
-      console.log(`[Happy Pharmacy Khata] Local HTTPS LAN server listening on port ${config.httpsPort}`);
+      console.log(
+        `[Happy Pharmacy Khata] Local HTTPS LAN server listening on https://0.0.0.0:${config.httpsPort} (SAN IPs: ${security.tlsMaterial.sanIps.join(', ')})`,
+      );
       if (lanIps.length > 0) {
         console.log(
           `[Happy Pharmacy Khata] Android Wi-Fi HTTPS endpoint(s): ${lanIps
@@ -105,7 +135,7 @@ async function startServer() {
         );
       } else {
         console.warn(
-          '[Happy Pharmacy Khata] No private Wi-Fi/Ethernet LAN IPv4 detected. Connect to local Wi-Fi before scanning QR from Android.',
+          '[Happy Pharmacy Khata] No private Wi-Fi/Ethernet LAN IPv4 detected. Connect to local Wi-Fi before generating a pairing QR code.',
         );
       }
     });
