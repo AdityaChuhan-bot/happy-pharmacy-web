@@ -1,0 +1,6 @@
+{
+  "name": "Happy Pharmacy Khata",
+  "description": "Central local SQLite backend, desktop billing and khata web application, and Android Wi-Fi sync host for Happy Pharmacy.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

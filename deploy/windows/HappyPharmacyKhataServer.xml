@@ -1,0 +1,26 @@
+<service>
+  <id>HappyPharmacyKhataServer</id>
+  <name>Happy Pharmacy Khata Local Server</name>
+  <description>Central SQLite database host, desktop web server, and local Wi-Fi sync API for Happy Pharmacy Khata.</description>
+  <executable>node</executable>
+  <arguments>node_modules/tsx/dist/cli.mjs server.ts</arguments>
+  <workingdirectory>%BASE%\..\..</workingdirectory>
+  <startmode>Automatic</startmode>
+  <delayedAutoStart>true</delayedAutoStart>
+  <env name="NODE_ENV" value="production" />
+  <env name="PORT" value="3000" />
+  <env name="HTTPS_PORT" value="8443" />
+  <env name="ENABLE_LOCAL_HTTPS" value="true" />
+  <env name="ENFORCE_LAN_ONLY" value="true" />
+  <env name="DATA_DIR" value="C:\ProgramData\HappyPharmacyKhata" />
+  <env name="AUTO_BACKUP_HOUR" value="22" />
+  <logpath>C:\ProgramData\HappyPharmacyKhata\logs</logpath>
+  <log mode="roll-by-size">
+    <sizeThreshold>10240</sizeThreshold>
+    <keepFiles>7</keepFiles>
+  </log>
+  <onfailure action="restart" delay="5 sec" />
+  <onfailure action="restart" delay="15 sec" />
+  <onfailure action="restart" delay="60 sec" />
+  <resetfailure>1 hour</resetfailure>
+</service>
