@@ -108,14 +108,51 @@ Refer to the respective repository configuration files for implementation-specif
 
 ## 6. Installation & Setup
 
-### Clone the Web Repository
+### Portable Windows Laptop Setup (No Admin Access, No Node.js Required)
+
+Use this method on any standard Windows laptop without installing Node.js system-wide:
+
+1. **Download the project ZIP** (from Google AI Studio or GitHub).
+2. **Extract the ZIP** into a normal folder such as `Downloads\Happy Pharmacy Web` or `Desktop\Happy Pharmacy Web` (folder paths with spaces are supported).
+3. **Open the extracted folder** and locate **`run-happy-pharmacy-no-nodejs.bat`** next to `package.json`.
+4. **Double-click `run-happy-pharmacy-no-nodejs.bat`** to start.
+   - On the first run, it automatically downloads official portable **Node.js 22 LTS** into `.runtime\node-portable` (inside the project folder only — no Administrator access and no Windows system PATH changes).
+   - It installs dependencies cleanly and auto-generates valid local TLS certificates inside `data\certs\` for Android HTTPS certificate pinning.
+5. **Allow Windows Firewall on Private Networks**: if Windows Defender Firewall prompts when Node.js starts, allow **Private networks** so your Android phone on the same Wi-Fi can connect.
+6. **Use the Desktop Web App**: your browser opens automatically to **`http://127.0.0.1:3000`** once the server is ready. Keep the terminal window open while working and press **`Ctrl+C`** to stop safely.
+7. **Pair your Android phone**: open **Settings** (gear icon at the bottom-left of the sidebar) → **Wi-Fi & Android Sync** → **Generate Pairing QR Code**, then scan the QR code from the **Happy Pharmacy Khata** Android app on the same Wi-Fi network.
+
+> **Updating later without losing data:** Your SQLite database lives in `data\db\khata.sqlite`. When updating files from a newer ZIP, keep your existing `data\db\` and `data\backups\` folders — the server preserves existing records on every startup.
+
+### Troubleshooting (Windows Portable & Wi-Fi Sync)
+
+- **Dependency install fails (`npm install`)**:
+  - Verify your laptop has internet access on first launch and re-run `run-happy-pharmacy-no-nodejs.bat`.
+  - If Windows Security / antivirus locks files inside `node_modules`, allow the extracted folder and retry.
+  - Close any other running Happy Pharmacy terminal window before retrying.
+- **Certificate startup error (`ERR_OSSL_PEM_NO_START_LINE` or invalid PEM)**:
+  - The server automatically detects missing, 0-byte, or corrupted files in `data\certs\` and regenerates a fresh Local Root CA + Server SAN certificate with SPKI pinning on startup.
+  - After a certificate regeneration, scan a fresh QR code in Android so the app pins the new SPKI hash.
+- **Windows Firewall blocks Android phone from connecting**:
+  - Confirm both the laptop and Android phone are on the **same Wi-Fi network** (avoid Guest Wi-Fi with AP/client isolation).
+  - Set the laptop Wi-Fi network profile to **Private** in Windows Settings → Network & internet → Wi-Fi.
+  - Allow inbound TCP traffic on ports **3000** (local web UI) and **8443** (Android pinned HTTPS) for Private networks.
+- **Wrong LAN IP or no LAN IP detected**:
+  - Disconnect VPNs or connect to your pharmacy Wi-Fi, then click **Generate Fresh Code**.
+  - The server automatically prioritizes real Wi-Fi/Ethernet adapters over virtual adapters (WSL/Hyper-V/VirtualBox). You can also explicitly set `HOST_LAN_IP=192.168.x.y` in `.env`.
+
+### Developer / Git Clone Setup
+
+#### Clone the Web Repository
 
 ```bash
 git clone https://github.com/AdityaChuhan-bot/happy-pharmacy-web.git
 cd happy-pharmacy-web
+npm install
+npm run dev
 ```
 
-### Clone the Android Repository
+#### Clone the Android Repository
 
 ```bash
 git clone https://github.com/AdityaChuhan-bot/happy-pharmacy-App.git

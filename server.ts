@@ -5,7 +5,7 @@ import https from 'node:https';
 import path from 'node:path';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
-import { loadServerConfig } from './server/config';
+import { detectLanIpv4Addresses, loadServerConfig } from './server/config';
 import { KhataDatabase } from './server/db';
 import { SyncEventBus } from './server/events';
 import { createApiRouter } from './server/routes';
@@ -73,9 +73,11 @@ async function startServer() {
 
   const httpServer = http.createServer(app);
   httpServer.listen(config.port, '0.0.0.0', () => {
-    console.log(`[Happy Pharmacy Khata] Local HTTP server listening on http://localhost:${config.port}`);
+    console.log(`[Happy Pharmacy Khata] Desktop Web UI listening on http://127.0.0.1:${config.port}`);
     console.log(`[Happy Pharmacy Khata] SQLite database stored at ${config.dbPath}`);
+    console.log(`[Happy Pharmacy Khata] Desktop ID: ${security.desktopId}`);
     console.log(`[Happy Pharmacy Khata] TLS SPKI Pin: ${security.tlsMaterial.spkiSha256Pin}`);
+    console.log(`[Happy Pharmacy Khata] Visual Fingerprint: ${security.tlsMaterial.visualFingerprintHex}`);
   });
 
   let httpsServer: https.Server | null = null;
@@ -87,8 +89,25 @@ async function startServer() {
       },
       app,
     );
+    httpsServer.on('error', (err: NodeJS.ErrnoException) => {
+      console.error(
+        `[Happy Pharmacy Khata] Local HTTPS listener error on port ${config.httpsPort}: ${err.message}`,
+      );
+    });
     httpsServer.listen(config.httpsPort, '0.0.0.0', () => {
-      console.log(`[Happy Pharmacy Khata] Local HTTPS LAN server listening on https://0.0.0.0:${config.httpsPort}`);
+      const lanIps = detectLanIpv4Addresses();
+      console.log(`[Happy Pharmacy Khata] Local HTTPS LAN server listening on port ${config.httpsPort}`);
+      if (lanIps.length > 0) {
+        console.log(
+          `[Happy Pharmacy Khata] Android Wi-Fi HTTPS endpoint(s): ${lanIps
+            .map((ip) => `https://${ip}:${config.httpsPort}`)
+            .join(', ')}`,
+        );
+      } else {
+        console.warn(
+          '[Happy Pharmacy Khata] No private Wi-Fi/Ethernet LAN IPv4 detected. Connect to local Wi-Fi before scanning QR from Android.',
+        );
+      }
     });
   }
 

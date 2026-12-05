@@ -40,12 +40,21 @@ export function createApiRouter(deps: {
 
   // 1. Unauthenticated liveness & pairing claim + desktop loopback session bootstrap
   router.get('/health', (_req, res) => {
+    const nowMs = Date.now();
     res.json({
       status: 'ok',
       app: 'Happy Pharmacy Khata',
-      server_time: new Date().toISOString(),
+      server_time: new Date(nowMs).toISOString(),
       https_enabled: config.enableLocalHttps,
       latest_cursor: db.getLatestCursor(),
+      // Android HealthResponseDto contract
+      service: 'HappyPharmacyDesktop',
+      apiVersion: 1,
+      desktopId: security.desktopId,
+      desktopName: security.getDesktopDisplayName(),
+      certPinSha256: security.tlsMaterial.spkiSha256Pin,
+      nextCertPinSha256: null,
+      serverTimeMs: nowMs,
     });
   });
 
@@ -66,27 +75,101 @@ export function createApiRouter(deps: {
     });
   });
 
-  router.post('/pairing/claim', (req, res, next) => {
+  const handlePairingClaim = (req: Request, res: Response, next: NextFunction) => {
     try {
-      const { code, device_name, platform } = req.body || {};
-      const claimed = security.claimPairingCode({
-        code,
-        deviceName: device_name,
-        platform,
-      });
-      events.broadcast('device:status', {
-        connected_clients: events.getConnectedCount(),
-        active_device_ids: events.getActiveDeviceIds(),
-        newly_paired: claimed.device_name,
-      });
-      res.status(201).json(claimed);
+      const body = req.body || {};
+      const code = body.pairingCode ?? body.code;
+      const deviceName = body.deviceName ?? body.device_name;
+      const androidDeviceId = body.androidDeviceId ?? body.android_device_id;
+      const appVersion = body.appVersion ?? body.app_version;
+      const platform = body.platform ?? 'android';
+      const idempotencyKey = req.header('Idempotency-Key');
+
+      const result = executeWithIdempotency(
+        db,
+        {
+          idempotencyKey,
+          method: 'POST',
+          path: '/api/v1/pair/claim',
+          requestBody: { code, deviceName, androidDeviceId, appVersion },
+        },
+        () => {
+          const claimed = security.claimPairingCode({
+            code,
+            deviceName,
+            androidDeviceId,
+            appVersion,
+            platform,
+          });
+          return { status: 201, body: claimed };
+        },
+      );
+
+      if (!result.replayed) {
+        events.broadcast('device:status', {
+          connected_clients: events.getConnectedCount(),
+          active_device_ids: events.getActiveDeviceIds(),
+          newly_paired: result.body.device_name,
+        });
+      }
+      res.status(result.status).json(result.body);
+    } catch (err) {
+      next(err);
+    }
+  };
+
+  // Canonical Android endpoint + legacy alias
+  router.post('/pair/claim', handlePairingClaim);
+  router.post('/pairing/claim', handlePairingClaim);
+
+  // Everything below requires valid Bearer auth (desktop operator token or paired Android device token)
+  router.use(security.authenticateMiddleware);
+
+  // Android token rotation & self-unpair / desktop revoke endpoints
+  router.post('/pair/rotate-token', (req: AuthenticatedRequest, res, next) => {
+    try {
+      if (req.authIsDesktop || !req.authDeviceId) {
+        res.status(400).json({
+          error: {
+            code: 'ANDROID_DEVICE_REQUIRED',
+            message: 'Token rotation applies only to paired Android devices.',
+          },
+        });
+        return;
+      }
+      const rotated = security.rotateDeviceToken(req.authDeviceId);
+      res.json(rotated);
     } catch (err) {
       next(err);
     }
   });
 
-  // Everything below requires valid Bearer auth (desktop operator token or paired Android device token)
-  router.use(security.authenticateMiddleware);
+  router.post('/pair/revoke', (req: AuthenticatedRequest, res) => {
+    const targetId = String(req.body?.androidDeviceId || req.body?.id || '').trim();
+    if (!targetId) {
+      res.status(400).json({
+        error: { code: 'VALIDATION_ERROR', message: 'androidDeviceId is required.' },
+      });
+      return;
+    }
+    if (!req.authIsDesktop && req.authDeviceId !== targetId) {
+      res.status(403).json({
+        error: { code: 'FORBIDDEN', message: 'Devices can only revoke their own pairing session.' },
+      });
+      return;
+    }
+    const now = new Date().toISOString();
+    const info = db.raw
+      .prepare('UPDATE paired_devices SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL')
+      .run(now, targetId);
+    if (info.changes > 0) {
+      events.broadcast('device:status', {
+        revoked_device_id: targetId,
+        connected_clients: events.getConnectedCount(),
+      });
+    }
+    res.json({ revoked: info.changes > 0, id: targetId, revoked_at: now });
+  });
 
   // 2. Real-time Server-Sent Events stream
   router.get('/events', (req: AuthenticatedRequest, res) => {
@@ -102,6 +185,8 @@ export function createApiRouter(deps: {
   // 3. System network & pairing administration
   router.get('/system/network', (_req, res) => {
     const info: NetworkInfo = {
+      desktop_id: security.desktopId,
+      desktop_name: security.getDesktopDisplayName(),
       hostname: os.hostname(),
       mdns_host: 'happy-pharmacy.local',
       lan_ips: detectLanIpv4Addresses(),
@@ -109,6 +194,7 @@ export function createApiRouter(deps: {
       https_port: config.httpsPort,
       https_enabled: config.enableLocalHttps,
       spki_sha256_pin: security.tlsMaterial.spkiSha256Pin,
+      visual_fingerprint: security.tlsMaterial.visualFingerprintHex,
       cert_fingerprint_sha256: security.tlsMaterial.certFingerprintSha256,
       data_dir: config.dataDir,
       enforce_lan_only: config.enforceLanOnly,
@@ -148,11 +234,23 @@ export function createApiRouter(deps: {
       )
       .all() as PairedDevice[];
 
+    const activeAndroidItems = rows
+      .filter((d) => !d.revoked_at)
+      .map((d) => ({
+        androidDeviceId: d.id,
+        deviceName: d.device_name,
+        appVersion: d.platform,
+        pairedAtMs: Date.parse(d.paired_at) || 0,
+        lastSeenAtMs: d.last_seen_at ? Date.parse(d.last_seen_at) || 0 : Date.parse(d.paired_at) || 0,
+      }));
+
     res.json({
       devices: rows.map((d) => ({
         ...d,
         is_online: !d.revoked_at && events.isDeviceOnline(d.id),
       })),
+      // Android PairedDevicesResponseDto contract
+      items: activeAndroidItems,
     });
   });
 

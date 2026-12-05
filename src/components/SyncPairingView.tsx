@@ -85,16 +85,32 @@ export function SyncPairingView({
     }
   };
 
-  const primaryIp = network?.lan_ips[0] || '127.0.0.1';
-  const activePort = network?.https_enabled ? network.https_port : network?.http_port || 3000;
-  const activeProto = network?.https_enabled ? 'https' : 'http';
-  const lanUrl = `${activeProto}://${primaryIp}:${activePort}`;
+  const detectedLanIps = network?.lan_ips || [];
+  const httpsPort = network?.https_port || 8443;
+  const primaryLanUrl =
+    detectedLanIps.length > 0 ? `https://${detectedLanIps[0]}:${httpsPort}` : `https://happy-pharmacy.local:${httpsPort}`;
 
   return (
     <div className="space-y-6">
       {error && (
         <div className="rounded-md border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700">
           {error}
+        </div>
+      )}
+
+      {network && !network.https_enabled && (
+        <div className="rounded-md border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800">
+          Local HTTPS is currently disabled. Start the server with{' '}
+          <code className="font-mono-tabular font-semibold">ENABLE_LOCAL_HTTPS=true</code> so the Android app can
+          connect over pinned HTTPS on port {httpsPort}.
+        </div>
+      )}
+
+      {network && network.https_enabled && detectedLanIps.length === 0 && (
+        <div className="rounded-md border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800">
+          No private Wi-Fi/Ethernet LAN IPv4 address was detected on this machine. Connect this PC to your pharmacy
+          Wi-Fi network (or set <code className="font-mono-tabular font-semibold">HOST_LAN_IP</code>) before scanning
+          the QR code from Android.
         </div>
       )}
 
@@ -105,7 +121,7 @@ export function SyncPairingView({
             <div>
               <h2 className="text-base font-semibold text-slate-900">Pair Android Phone</h2>
               <p className="mt-0.5 text-xs text-slate-500">
-                Generates a 3-minute single-use code with your local HTTPS certificate SPKI pin
+                Generates a 3-minute single-use v1 pairing QR with local HTTPS LAN endpoints &amp; SPKI pin
               </p>
             </div>
             <QrCode className="h-5 w-5 text-teal-700 shrink-0" />
@@ -113,6 +129,11 @@ export function SyncPairingView({
 
           {pairing ? (
             <div className="space-y-4">
+              {pairing.lan_warning && (
+                <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-800">
+                  {pairing.lan_warning}
+                </div>
+              )}
               <div className="flex flex-col items-center rounded-md border border-slate-200 bg-slate-50 p-5">
                 <img
                   src={pairing.qr_data_url}
@@ -124,7 +145,10 @@ export function SyncPairingView({
                   {pairing.code}
                 </p>
                 <p className="mt-1 font-mono-tabular text-[11px] text-slate-500">
-                  Expires at {new Date(pairing.expires_at).toLocaleTimeString()}
+                  Protocol v{pairing.qr_payload.v} · Expires at {new Date(pairing.expires_at).toLocaleTimeString()}
+                </p>
+                <p className="mt-1.5 text-center font-mono-tabular text-[11px] text-slate-600 break-all">
+                  {pairing.qr_payload.urls[0]}
                 </p>
               </div>
               <button
@@ -158,20 +182,35 @@ export function SyncPairingView({
           {/* Local HTTPS & SPKI Pin Details */}
           {network && (
             <div className="space-y-3 border-t border-slate-200 pt-4 text-xs">
-              <div className="flex items-center justify-between">
-                <span className="font-medium text-slate-700">Desktop LAN Address</span>
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-slate-700">Android HTTPS LAN URL</span>
                 <button
                   type="button"
-                  onClick={() => copyValue('url', lanUrl)}
+                  onClick={() => copyValue('url', primaryLanUrl)}
                   className="inline-flex items-center gap-1 font-mono-tabular text-teal-700 hover:text-teal-800"
                 >
-                  {lanUrl}
+                  {primaryLanUrl}
                   {copiedKey === 'url' ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
                 </button>
               </div>
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <span className="font-medium text-slate-700">mDNS Hostname</span>
                 <span className="font-mono-tabular text-slate-900">{network.mdns_host}</span>
+              </div>
+              <div>
+                <div className="flex items-center justify-between">
+                  <span className="font-medium text-slate-700">Visual Certificate Fingerprint</span>
+                  <button
+                    type="button"
+                    onClick={() => copyValue('vfp', network.visual_fingerprint)}
+                    className="inline-flex items-center gap-1 text-teal-700 hover:text-teal-800"
+                  >
+                    {copiedKey === 'vfp' ? 'Copied' : 'Copy'}
+                  </button>
+                </div>
+                <p className="mt-1 break-all rounded bg-slate-50 px-2.5 py-1.5 font-mono-tabular text-[11px] font-semibold tracking-wide text-slate-800 border border-slate-200">
+                  {network.visual_fingerprint}
+                </p>
               </div>
               <div>
                 <div className="flex items-center justify-between">

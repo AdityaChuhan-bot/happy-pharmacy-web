@@ -159,22 +159,28 @@ export interface PairedDevice {
   is_online?: boolean;
 }
 
+export interface PairingQrPayload {
+  v: 1;
+  desktopId: string;
+  serviceName: string;
+  urls: string[];
+  code: string;
+  pin: string;
+  exp: number;
+}
+
 export interface PairingSessionResponse {
   code: string;
   expires_at: string;
   qr_data_url: string;
-  qr_payload: {
-    host: string;
-    mdns: string;
-    port: number;
-    protocol: 'https' | 'http';
-    code: string;
-    spki_sha256_pin: string;
-    expires_at: string;
-  };
+  qr_payload: PairingQrPayload;
+  visual_fingerprint: string;
+  lan_warning: string | null;
 }
 
 export interface NetworkInfo {
+  desktop_id: string;
+  desktop_name: string;
   hostname: string;
   mdns_host: string;
   lan_ips: string[];
@@ -182,6 +188,7 @@ export interface NetworkInfo {
   https_port: number;
   https_enabled: boolean;
   spki_sha256_pin: string;
+  visual_fingerprint: string;
   cert_fingerprint_sha256: string;
   data_dir: string;
   enforce_lan_only: boolean;

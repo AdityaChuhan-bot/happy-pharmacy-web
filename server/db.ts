@@ -10,7 +10,7 @@ export class KhataDatabase {
     this.dbPath = dbPath;
     this.db = this.openConnection(dbPath);
     this.initSchema();
-    if (options?.seedIfEmpty !== false) {
+    if (options?.seedIfEmpty === true) {
       this.seedInitialDataIfEmpty();
     }
   }
@@ -52,6 +52,21 @@ export class KhataDatabase {
   public getLatestCursor(): number {
     const row = this.db.prepare('SELECT COALESCE(MAX(cursor), 0) AS c FROM change_log').get() as { c: number };
     return row.c;
+  }
+
+  public getOrCreateDesktopId(): string {
+    const existing = this.db
+      .prepare('SELECT value FROM server_meta WHERE key = ?')
+      .get('desktop_id') as { value: string } | undefined;
+    if (existing?.value && existing.value.trim().length > 0) {
+      return existing.value.trim();
+    }
+    const desktopId = `hpk-desktop-${crypto.randomUUID()}`;
+    const now = new Date().toISOString();
+    this.db
+      .prepare('INSERT OR REPLACE INTO server_meta (key, value, updated_at) VALUES (?, ?, ?)')
+      .run('desktop_id', desktopId, now);
+    return desktopId;
   }
 
   public appendChangeLog(
@@ -262,6 +277,12 @@ export class KhataDatabase {
         integrity_ok INTEGER NOT NULL DEFAULT 1,
         verified_at TEXT,
         created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS server_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at TEXT NOT NULL
       );
     `);
 

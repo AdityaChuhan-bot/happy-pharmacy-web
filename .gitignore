@@ -2,6 +2,13 @@ node_modules/
 build/
 dist/
 coverage/
+.runtime/
+.playwright-cli/
+data/certs/
+data/tmp/
+data/backups/
+data/db/*.sqlite-wal
+data/db/*.sqlite-shm
 .DS_Store
 *.log
 .env*

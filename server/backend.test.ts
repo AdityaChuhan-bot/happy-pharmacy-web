@@ -136,7 +136,8 @@ test('pairing code is single-use and produces valid TLS SPKI pin', async () => {
   try {
     const session = await security.createPairingSession();
     assert.match(session.code, /^\d{6}$/);
-    assert.match(session.qr_payload.spki_sha256_pin, /^sha256\/[A-Za-z0-9+/=]+$/);
+    assert.equal(session.qr_payload.v, 1);
+    assert.match(session.qr_payload.pin, /^sha256\/[A-Za-z0-9+/=]+$/);
 
     const claimed = security.claimPairingCode({ code: session.code, deviceName: 'Counter Pixel' });
     assert.ok(claimed.device_token.startsWith('hpk_'));
@@ -144,7 +145,7 @@ test('pairing code is single-use and produces valid TLS SPKI pin', async () => {
     // Reusing the same pairing code must fail
     assert.throws(
       () => security.claimPairingCode({ code: session.code, deviceName: 'Second Phone' }),
-      /already been used|invalid/i,
+      /already (?:been )?used|invalid/i,
     );
   } finally {
     events.destroy();
@@ -339,4 +340,190 @@ test('createInvoice atomically creates a new customer when absent and auto-picks
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('TLS certificate loader automatically recovers from zero-byte and corrupted PEM files while preserving valid SPKI pins', async () => {
+  const { ensureLocalTlsCertificates } = await import('./security');
+  const dir = makeTempDir('hpk-certs-');
+
+  try {
+    // 1. Simulate the exact zero-byte cert files that triggered ERR_OSSL_PEM_NO_START_LINE
+    for (const filename of [
+      'happy-pharmacy-root-ca.crt',
+      'happy-pharmacy-root-ca.key',
+      'server.crt',
+      'server.key',
+    ]) {
+      fs.writeFileSync(path.join(dir, filename), '');
+    }
+
+    const recoveredFromEmpty = ensureLocalTlsCertificates(dir);
+    assert.equal(recoveredFromEmpty.regenerated, true);
+    assert.match(recoveredFromEmpty.regenerationReason || '', /empty|0-byte/i);
+    assert.match(recoveredFromEmpty.spkiSha256Pin, /^sha256\/[A-Za-z0-9+/]{43}=$/);
+    assert.match(recoveredFromEmpty.visualFingerprintHex, /^([0-9A-F]{4} ){15}[0-9A-F]{4}$/);
+
+    // 2. Subsequent load must reuse existing valid certs and preserve identical SPKI pin
+    const reused = ensureLocalTlsCertificates(dir);
+    assert.equal(reused.regenerated, false);
+    assert.equal(reused.spkiSha256Pin, recoveredFromEmpty.spkiSha256Pin);
+    assert.equal(reused.visualFingerprintHex, recoveredFromEmpty.visualFingerprintHex);
+
+    // 3. Simulate corrupted/truncated PEM content -> must auto-regenerate cleanly
+    fs.writeFileSync(path.join(dir, 'server.crt'), '-----BEGIN CERTIFICATE-----\nCORRUPTED\n-----END CERTIFICATE-----\n');
+    const recoveredFromCorrupt = ensureLocalTlsCertificates(dir);
+    assert.equal(recoveredFromCorrupt.regenerated, true);
+    assert.match(recoveredFromCorrupt.spkiSha256Pin, /^sha256\/[A-Za-z0-9+/]{43}=$/);
+    assert.notEqual(recoveredFromCorrupt.spkiSha256Pin, recoveredFromEmpty.spkiSha256Pin);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Android QR pairing payload contract, LAN IP ranking, /api/v1/pair/claim handshake, and restart persistence', async () => {
+  const { detectLanIpv4Addresses } = await import('./config');
+  const http = await import('node:http');
+  const dir = makeTempDir('hpk-pair-');
+
+  // Verify LAN IP ranking puts real Wi-Fi ahead of WSL/Hyper-V/VirtualBox and drops loopback/APIPA
+  const rankedIps = detectLanIpv4Addresses(
+    {
+      Loopback: [{ address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: true, cidr: '127.0.0.1/8' }],
+      'vEthernet (WSL)': [{ address: '172.24.16.1', netmask: '255.255.240.0', family: 'IPv4', mac: '00:15:5d:00:00:01', internal: false, cidr: '172.24.16.1/20' }],
+      'VirtualBox Host-Only': [{ address: '192.168.56.1', netmask: '255.255.255.0', family: 'IPv4', mac: '0a:00:27:00:00:00', internal: false, cidr: '192.168.56.1/24' }],
+      'Link-Local': [{ address: '169.254.44.55', netmask: '255.255.0.0', family: 'IPv4', mac: 'aa:bb:cc:dd:ee:ff', internal: false, cidr: '169.254.44.55/16' }],
+      'Wi-Fi': [{ address: '192.168.1.42', netmask: '255.255.255.0', family: 'IPv4', mac: '11:22:33:44:55:66', internal: false, cidr: '192.168.1.42/24' }],
+    },
+    '',
+  );
+  assert.equal(rankedIps[0], '192.168.1.42');
+  assert.equal(rankedIps.includes('127.0.0.1'), false);
+  assert.equal(rankedIps.includes('169.254.44.55'), false);
+
+  const firstInstance = buildKhataApp(dir, { seedIfEmpty: false });
+  const server = http.createServer(firstInstance.app);
+
+  try {
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    assert.ok(address && typeof address === 'object');
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+
+    // Verify GET /api/v1/health returns exact Android HealthResponseDto fields
+    const healthRes = await fetch(`${baseUrl}/api/v1/health`);
+    assert.equal(healthRes.status, 200);
+    const health = (await healthRes.json()) as Record<string, unknown>;
+    assert.equal(health.service, 'HappyPharmacyDesktop');
+    assert.equal(health.apiVersion, 1);
+    assert.equal(health.desktopId, firstInstance.security.desktopId);
+    assert.equal(health.certPinSha256, firstInstance.security.tlsMaterial.spkiSha256Pin);
+    assert.equal(typeof health.serverTimeMs, 'number');
+
+    // Verify createPairingSession emits exact Android PairingQrPayload (v=1, desktopId, serviceName, urls, code, pin, exp)
+    const session = await firstInstance.security.createPairingSession(['192.168.1.42']);
+    assert.equal(session.qr_payload.v, 1);
+    assert.equal(session.qr_payload.desktopId, firstInstance.security.desktopId);
+    assert.equal(session.qr_payload.serviceName, 'HappyPharmacyDesktop');
+    assert.deepEqual(session.qr_payload.urls, [
+      `https://192.168.1.42:${firstInstance.config.httpsPort}`,
+      `https://happy-pharmacy.local:${firstInstance.config.httpsPort}`,
+    ]);
+    assert.match(session.qr_payload.code, /^\d{6}$/);
+    assert.equal(session.qr_payload.pin, firstInstance.security.tlsMaterial.spkiSha256Pin);
+    assert.equal(typeof session.qr_payload.exp, 'number');
+    assert.ok(session.qr_payload.exp > Date.now());
+    assert.equal(session.qr_payload.urls.some((u) => u.includes('127.0.0.1') || u.includes('localhost') || u.startsWith('http://')), false);
+
+    // Verify Android POST /api/v1/pair/claim handshake
+    const claimRes = await fetch(`${baseUrl}/api/v1/pair/claim`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Idempotency-Key': 'android-claim-1',
+      },
+      body: JSON.stringify({
+        pairingCode: session.qr_payload.code,
+        androidDeviceId: 'android-device-uuid-1',
+        deviceName: 'Samsung Galaxy A54',
+        appVersion: '1.0',
+      }),
+    });
+    assert.equal(claimRes.status, 201);
+    const claimBody = (await claimRes.json()) as Record<string, unknown>;
+    assert.equal(typeof claimBody.deviceToken, 'string');
+    assert.equal(claimBody.desktopId, firstInstance.security.desktopId);
+    assert.equal(claimBody.certPinSha256, firstInstance.security.tlsMaterial.spkiSha256Pin);
+    assert.equal(typeof claimBody.tokenIssuedAtMs, 'number');
+    assert.equal(typeof claimBody.currentCursor, 'number');
+
+    // Reusing the same pairing code with a new idempotency key must fail with 409 PAIRING_CODE_USED
+    const reuseRes = await fetch(`${baseUrl}/api/v1/pair/claim`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Idempotency-Key': 'android-claim-2',
+      },
+      body: JSON.stringify({
+        pairingCode: session.qr_payload.code,
+        androidDeviceId: 'android-device-uuid-2',
+        deviceName: 'Other Phone',
+        appVersion: '1.0',
+      }),
+    });
+    assert.equal(reuseRes.status, 409);
+    const reuseBody = (await reuseRes.json()) as { error: { code: string } };
+    assert.equal(reuseBody.error.code, 'PAIRING_CODE_USED');
+
+    // Verify Android token rotation endpoint works with the claimed device token
+    const rotateRes = await fetch(`${baseUrl}/api/v1/pair/rotate-token`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${claimBody.deviceToken as string}`,
+        'Idempotency-Key': 'rotate-1',
+      },
+    });
+    assert.equal(rotateRes.status, 200);
+    const rotateBody = (await rotateRes.json()) as { deviceToken: string; tokenIssuedAtMs: number };
+    assert.ok(rotateBody.deviceToken && rotateBody.deviceToken !== claimBody.deviceToken);
+
+    // Create customer before simulated restart to verify SQLite persistence
+    firstInstance.ledger.createAccount(
+      { account_type: 'CUSTOMER', name: 'Persistent Customer', phone: '9829000111' },
+      'desktop-web',
+    );
+    const savedDesktopId = firstInstance.security.desktopId;
+    const savedPin = firstInstance.security.tlsMaterial.spkiSha256Pin;
+
+    server.close();
+    firstInstance.events.destroy();
+    firstInstance.db.close();
+
+    // Restart app against same data dir: DB records, desktopId, and TLS SPKI pin must survive intact
+    const restarted = buildKhataApp(dir, { seedIfEmpty: false });
+    try {
+      assert.equal(restarted.security.desktopId, savedDesktopId);
+      assert.equal(restarted.security.tlsMaterial.spkiSha256Pin, savedPin);
+      assert.equal(restarted.security.tlsMaterial.regenerated, false);
+      const customers = restarted.ledger.listAccounts({ type: 'CUSTOMER' });
+      assert.equal(customers.length, 1);
+      assert.equal(customers[0].name, 'Persistent Customer');
+    } finally {
+      restarted.events.destroy();
+      restarted.db.close();
+    }
+  } finally {
+    try {
+      server.close();
+    } catch {
+      // already closed
+    }
+    try {
+      firstInstance.events.destroy();
+      firstInstance.db.close();
+    } catch {
+      // already closed
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 
