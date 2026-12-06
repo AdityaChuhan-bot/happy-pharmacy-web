@@ -514,7 +514,7 @@ test('Android QR pairing payload contract, LAN IP filtering, NO_LAN_IP refusal, 
     const healthRes = await fetch(`${baseUrl}/api/v1/health`);
     assert.equal(healthRes.status, 200);
     const health = (await healthRes.json()) as Record<string, unknown>;
-    assert.equal(health.service, 'HappyPharmacyDesktop');
+    assert.equal(health.service, 'happy-pharmacy-khata');
     assert.equal(health.apiVersion, 1);
     assert.equal(health.desktopId, firstInstance.security.desktopId);
     assert.equal(health.certPinSha256, session.qr_payload.pin);
@@ -627,6 +627,225 @@ test('Android QR pairing payload contract, LAN IP filtering, NO_LAN_IP refusal, 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('fresh database starts empty without sample data and supports full Android companion sync & migration APIs', async () => {
+  const http = await import('node:http');
+  const dir = makeTempDir('hpk-android-sync-');
+  const instance = buildKhataApp(dir);
+  const server = http.createServer(instance.app);
+
+  try {
+    // 1. Fresh DB must have zero sample records and clean neutral business_settings
+    assert.equal(instance.ledger.listAccounts({ includeArchived: true }).length, 0);
+    assert.equal(instance.ledger.listInvoices().length, 0);
+    const defaultSettings = instance.ledger.getSettings();
+    assert.equal(defaultSettings.shop_name, 'Happy Pharmacy');
+    assert.equal(defaultSettings.address, '');
+    assert.equal(defaultSettings.gstin, '');
+    assert.equal(defaultSettings.upi_id, '');
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === 'object');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    // 2. Pair Android device via QR code
+    const pairSession = await instance.security.createPairingSession(['192.168.1.42']);
+    const claimRes = await fetch(`${baseUrl}/api/v1/pair/claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'claim-sync-1' },
+      body: JSON.stringify({
+        pairingCode: pairSession.qr_payload.code,
+        androidDeviceId: 'android-sync-dev-1',
+        deviceName: 'OnePlus Nord',
+        appVersion: '1.0',
+      }),
+    });
+    assert.equal(claimRes.status, 201);
+    const { deviceToken } = (await claimRes.json()) as { deviceToken: string };
+    const authHeaders = {
+      Authorization: `Bearer ${deviceToken}`,
+      'X-Device-Id': 'android-sync-dev-1',
+      'Content-Type': 'application/json',
+    };
+
+    // 3. Android creates & updates an account (POST /api/v1/accounts + PUT /api/v1/accounts/:id)
+    const createAcctRes = await fetch(`${baseUrl}/api/v1/accounts`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Idempotency-Key': 'acct-create-1' },
+      body: JSON.stringify({
+        id: 'android-cust-1',
+        idempotencyKey: 'acct-create-1',
+        category: 'CUSTOMER',
+        name: 'Aarav Verma',
+        phone: '9876500001',
+        address: 'Sector 14',
+      }),
+    });
+    assert.equal(createAcctRes.status, 201);
+    const createdAcct = (await createAcctRes.json()) as { account: { id: string; category: string; recordVersion: number }; serverRevision: number };
+    assert.equal(createdAcct.account.id, 'android-cust-1');
+    assert.equal(createdAcct.account.category, 'CUSTOMER');
+    assert.equal(createdAcct.account.recordVersion, 1);
+    assert.ok(createdAcct.serverRevision >= 1);
+
+    const updateAcctRes = await fetch(`${baseUrl}/api/v1/accounts/android-cust-1`, {
+      method: 'PUT',
+      headers: { ...authHeaders, 'Idempotency-Key': 'acct-upd-1' },
+      body: JSON.stringify({
+        expectedVersion: 1,
+        name: 'Aarav Verma',
+        phone: '9876500002',
+        address: 'Sector 15',
+        isActive: true,
+      }),
+    });
+    assert.equal(updateAcctRes.status, 200);
+    const updatedAcct = (await updateAcctRes.json()) as { account: { phone: string; recordVersion: number } };
+    assert.equal(updatedAcct.account.phone, '9876500002');
+    assert.equal(updatedAcct.account.recordVersion, 2);
+
+    // 4. Android posts credit & payment transactions, then reverses one (/api/v1/ledger/transactions)
+    const creditRes = await fetch(`${baseUrl}/api/v1/ledger/transactions`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Idempotency-Key': 'txn-cr-1' },
+      body: JSON.stringify({
+        id: 'android-txn-1',
+        idempotencyKey: 'txn-cr-1',
+        accountId: 'android-cust-1',
+        type: 'CUSTOMER_CREDIT',
+        amountPaise: 50000,
+        paymentMethod: 'CREDIT_BILL',
+        description: 'Prescription credit',
+        transactionDateMs: Date.now(),
+      }),
+    });
+    assert.equal(creditRes.status, 201);
+    const creditBody = (await creditRes.json()) as { accountBalancePaise: number; transaction: { id: string; type: string } };
+    assert.equal(creditBody.accountBalancePaise, 50000);
+    assert.equal(creditBody.transaction.type, 'CUSTOMER_CREDIT');
+
+    const revRes = await fetch(`${baseUrl}/api/v1/ledger/transactions/android-txn-1/reverse`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Idempotency-Key': 'txn-rev-1' },
+      body: JSON.stringify({
+        idempotencyKey: 'txn-rev-1',
+        reversalId: 'android-rev-1',
+        reason: 'Entered wrong amount',
+      }),
+    });
+    assert.equal(revRes.status, 201);
+    const revBody = (await revRes.json()) as { accountBalancePaise: number; originalTransaction: { isReversed: boolean }; reversalTransaction: { id: string } };
+    assert.equal(revBody.accountBalancePaise, 0);
+    assert.equal(revBody.originalTransaction.isReversed, true);
+    assert.equal(revBody.reversalTransaction.id, 'android-rev-1');
+
+    // 5. Android creates an invoice & cancels it (/api/v1/invoices)
+    const invRes = await fetch(`${baseUrl}/api/v1/invoices`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Idempotency-Key': 'inv-create-1' },
+      body: JSON.stringify({
+        id: 'android-inv-1',
+        idempotencyKey: 'inv-create-1',
+        invoiceDateMs: Date.now(),
+        customerAccountId: 'android-cust-1',
+        patientName: 'Aarav Verma',
+        postToCustomerKhata: true,
+        items: [
+          { productName: 'Dolo 650', packSize: 'Strip', hsnCode: '3004', quantity: 2, mrpPaise: 3000, discountBps: 0, sgstBps: 600, cgstBps: 600 },
+        ],
+      }),
+    });
+    assert.equal(invRes.status, 201);
+    const invBody = (await invRes.json()) as { invoice: { invoice: { id: string; grandTotalPaise: number }; items: unknown[] }; serverRevision: number };
+    assert.equal(invBody.invoice.invoice.id, 'android-inv-1');
+    assert.ok(invBody.invoice.invoice.grandTotalPaise > 0);
+    assert.equal(invBody.invoice.items.length, 1);
+
+    // 6. Android incremental sync pull (GET /api/v1/sync/changes?sinceCursor=0)
+    const syncRes = await fetch(`${baseUrl}/api/v1/sync/changes?sinceCursor=0&limit=200`, {
+      headers: authHeaders,
+    });
+    assert.equal(syncRes.status, 200);
+    const syncBody = (await syncRes.json()) as {
+      fromCursor: number;
+      nextCursor: number;
+      hasMore: boolean;
+      accounts: unknown[];
+      transactions: unknown[];
+      invoices: unknown[];
+      settings: { businessName: string } | null;
+      auditLogs: unknown[];
+    };
+    assert.equal(syncBody.fromCursor, 0);
+    assert.ok(syncBody.nextCursor >= 1);
+    assert.equal(syncBody.hasMore, false);
+    assert.equal(syncBody.accounts.length, 1);
+    assert.ok(syncBody.transactions.length >= 2);
+    assert.equal(syncBody.invoices.length, 1);
+    assert.equal(syncBody.settings?.businessName, 'Happy Pharmacy');
+    assert.ok(Array.isArray(syncBody.auditLogs));
+
+    // 7. Android settings GET & PUT (/api/v1/settings)
+    const getSetRes = await fetch(`${baseUrl}/api/v1/settings`, { headers: authHeaders });
+    assert.equal(getSetRes.status, 200);
+    const getSetBody = (await getSetRes.json()) as { businessName: string; recordVersion: number };
+    assert.equal(getSetBody.businessName, 'Happy Pharmacy');
+
+    // 8. Android resumable migration endpoints (/api/v1/migration/preflight -> /batch -> /finalize)
+    const preflightRes = await fetch(`${baseUrl}/api/v1/migration/preflight`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Idempotency-Key': 'mig-pre-1' },
+      body: JSON.stringify({
+        migrationBatchId: 'batch-1',
+        sourceType: 'ROOM_LIVE',
+        localTotals: { customerReceivablePaise: 10000, supplierPayablePaise: 0, accountCount: 1, transactionCount: 1, invoiceCount: 0 },
+        accountKeys: [{ id: 'mig-acct-1', category: 'CUSTOMER', name: 'Migrated Patient', phone: '9811000099' }],
+        transactionIdempotencyKeys: ['mig-txn-1'],
+        invoiceKeys: [],
+      }),
+    });
+    assert.equal(preflightRes.status, 200);
+    const preflightBody = (await preflightRes.json()) as { canProceed: boolean };
+    assert.equal(preflightBody.canProceed, true);
+
+    const batchRes = await fetch(`${baseUrl}/api/v1/migration/batch`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Idempotency-Key': 'mig-chunk-0' },
+      body: JSON.stringify({
+        migrationBatchId: 'batch-1',
+        batchIndex: 0,
+        totalBatches: 1,
+        chunkIdempotencyKey: 'mig-chunk-0',
+        accounts: [{ id: 'mig-acct-1', category: 'CUSTOMER', name: 'Migrated Patient', phone: '9811000099', balancePaise: 0, isActive: true, recordVersion: 1, serverRevision: 0, createdAtMs: Date.now(), updatedAtMs: Date.now() }],
+        transactions: [{ id: 'mig-txn-1', idempotencyKey: 'mig-txn-1', accountId: 'mig-acct-1', accountCategory: 'CUSTOMER', type: 'CUSTOMER_CREDIT', signedDeltaPaise: 10000, amountPaise: 10000, transactionDateMs: Date.now(), description: 'Old balance', paymentMethod: 'CREDIT_BILL', isReversed: false, serverRevision: 0, createdAtMs: Date.now(), updatedAtMs: Date.now() }],
+      }),
+    });
+    assert.equal(batchRes.status, 200);
+    const batchBody = (await batchRes.json()) as { importedCount: number };
+    assert.equal(batchBody.importedCount, 2);
+
+    const finRes = await fetch(`${baseUrl}/api/v1/migration/finalize`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Idempotency-Key': 'mig-fin-1' },
+      body: JSON.stringify({
+        migrationBatchId: 'batch-1',
+        totalBatches: 1,
+        localTotals: { customerReceivablePaise: 10000, supplierPayablePaise: 0, accountCount: 1, transactionCount: 1, invoiceCount: 0 },
+      }),
+    });
+    assert.equal(finRes.status, 200);
+    const finBody = (await finRes.json()) as { afterDesktopTotals: { accountCount: number }; newSyncCursor: number };
+    assert.equal(finBody.afterDesktopTotals.accountCount, 2);
+    assert.ok(finBody.newSyncCursor > 0);
+  } finally {
+    server.close();
+    instance.events.destroy();
+    instance.db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 
 
 

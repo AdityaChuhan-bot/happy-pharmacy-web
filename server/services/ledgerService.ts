@@ -377,6 +377,7 @@ export class LedgerService {
    */
   public createLedgerEntry(
     input: {
+      id?: string;
       account_id: string;
       entry_type: Exclude<LedgerEntryType, 'REVERSAL' | 'OPENING'>;
       direction: LedgerDirection;
@@ -386,6 +387,7 @@ export class LedgerService {
       invoice_id?: string | null;
       entry_date?: string;
       notes?: string;
+      legacy_android_id?: string | null;
     },
     sourceDeviceId: string,
   ): { entry: LedgerEntry; account: Account; cursor: number } {
@@ -409,7 +411,7 @@ export class LedgerService {
       const entryDate = input.entry_date && /^\d{4}-\d{2}-\d{2}$/.test(input.entry_date)
         ? input.entry_date
         : now.slice(0, 10);
-      const entryId = crypto.randomUUID();
+      const entryId = input.id && input.id.trim() ? input.id.trim() : crypto.randomUUID();
       const seqNo = this.nextLedgerSeq(conn);
 
       if (input.invoice_id) {
@@ -435,7 +437,7 @@ export class LedgerService {
             id, seq_no, account_id, entry_type, direction, amount_paise, signed_delta_paise,
             running_balance_paise, payment_mode, reference_no, invoice_id, reverses_entry_id,
             entry_date, notes, source_device_id, legacy_android_id, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)`,
         )
         .run(
           entryId,
@@ -452,6 +454,7 @@ export class LedgerService {
           entryDate,
           String(input.notes || '').trim(),
           sourceDeviceId,
+          input.legacy_android_id ?? null,
           now,
         );
 
@@ -493,6 +496,7 @@ export class LedgerService {
     entryId: string,
     reason: string,
     sourceDeviceId: string,
+    customReversalId?: string,
   ): { reversal: LedgerEntry; account: Account; cursor: number } {
     const cleanReason = String(reason || '').trim() || 'Entry reversed by operator';
     const result = this.db.runImmediate((conn) => {
@@ -517,7 +521,7 @@ export class LedgerService {
       const reverseDelta = -original.signed_delta_paise;
       const nextBalance = account.current_balance_paise + reverseDelta;
       const now = new Date().toISOString();
-      const reversalId = crypto.randomUUID();
+      const reversalId = customReversalId && customReversalId.trim() ? customReversalId.trim() : crypto.randomUUID();
       const seqNo = this.nextLedgerSeq(conn);
 
       if (original.invoice_id && original.entry_type === 'PAYMENT') {
@@ -594,6 +598,9 @@ export class LedgerService {
    */
   public createInvoice(
     input: {
+      id?: string;
+      ledger_entry_id?: string | null;
+      legacy_android_id?: string | null;
       account_id?: string;
       new_customer?: {
         name: string;
@@ -717,10 +724,11 @@ export class LedgerService {
         .run(fy, prefix, nextSeq, now);
 
       const invoiceNumber = formatInvoiceNumber(prefix, fy, nextSeq);
-      const invoiceId = crypto.randomUUID();
+      const invoiceId = input.id && input.id.trim() ? input.id.trim() : crypto.randomUUID();
       const balanceDuePaise = calc.grand_total_paise - paidPaise;
       const placeOfSupply =
-        String(input.place_of_supply || '').trim() || `${settings.state} (${settings.state_code})`;
+        String(input.place_of_supply || '').trim() ||
+        (settings.state ? `${settings.state}${settings.state_code ? ` (${settings.state_code})` : ''}` : '');
 
       conn
         .prepare(
@@ -729,7 +737,7 @@ export class LedgerService {
             place_of_supply, is_interstate, subtotal_paise, discount_paise, cgst_paise, sgst_paise,
             igst_paise, round_off_paise, grand_total_paise, paid_paise, balance_due_paise,
             notes, source_device_id, version, legacy_android_id, created_at, updated_at
-          ) VALUES (?, ?, ?, 'FINALIZED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, ?, ?)`,
+          ) VALUES (?, ?, ?, 'FINALIZED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
         )
         .run(
           invoiceId,
@@ -751,6 +759,7 @@ export class LedgerService {
           balanceDuePaise,
           String(input.notes || '').trim(),
           sourceDeviceId,
+          input.legacy_android_id ?? null,
           now,
           now,
         );
@@ -797,7 +806,7 @@ export class LedgerService {
           ) VALUES (?, ?, ?, 'INVOICE', ?, ?, ?, ?, NULL, ?, ?, NULL, ?, ?, ?, NULL, ?)`,
         )
         .run(
-          crypto.randomUUID(),
+          input.ledger_entry_id && input.ledger_entry_id.trim() ? input.ledger_entry_id.trim() : crypto.randomUUID(),
           this.nextLedgerSeq(conn),
           account.id,
           invoiceDirection,
