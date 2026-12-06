@@ -99,7 +99,7 @@ async function startServer() {
   if (config.enableLocalHttps) {
     httpsServer = https.createServer(
       {
-        cert: security.tlsMaterial.serverCertPem,
+        cert: `${security.tlsMaterial.serverCertPem}\n${security.tlsMaterial.caCertPem}`,
         key: security.tlsMaterial.serverKeyPem,
       },
       app,
@@ -107,11 +107,11 @@ async function startServer() {
     security.setTlsUpdateListener((updatedTls) => {
       try {
         httpsServer?.setSecureContext({
-          cert: updatedTls.serverCertPem,
+          cert: `${updatedTls.serverCertPem}\n${updatedTls.caCertPem}`,
           key: updatedTls.serverKeyPem,
         });
         console.log(
-          `[Happy Pharmacy Khata] Live HTTPS listener reloaded with updated SAN certificate (IPs: ${updatedTls.sanIps.join(', ')}) · New SPKI Pin: ${updatedTls.spkiSha256Pin}`,
+          `[Happy Pharmacy Khata] Live HTTPS listener reloaded with updated SAN certificate (IPs: ${updatedTls.sanIps.join(', ')}) · SPKI Pin: ${updatedTls.spkiSha256Pin}`,
         );
       } catch (err) {
         console.error('[Happy Pharmacy Khata] Failed to reload HTTPS TLS context:', err);

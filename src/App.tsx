@@ -100,6 +100,8 @@ export default function App() {
           if (evt.data.source_device_id && evt.data.source_device_id !== 'desktop-web') {
             showToast(`Synced update from Android (${String(evt.data.entity_type || 'khata')}).`);
           }
+        } else if (evt.type === 'device:status') {
+          setRefreshSignal((s) => s + 1);
         }
       },
     }).then((fn) => {

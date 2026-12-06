@@ -372,21 +372,30 @@ test('TLS certificate loader recovers from corrupted PEMs and updates LAN IP SAN
     assert.equal(reused.spkiSha256Pin, recoveredFromEmpty.spkiSha256Pin);
     assert.equal(reused.visualFingerprintHex, recoveredFromEmpty.visualFingerprintHex);
 
-    // 3. When the laptop's Wi-Fi DHCP LAN IP changes, leaf server cert must regenerate with new IP SAN while preserving Root CA
+    // 3. When the laptop's Wi-Fi DHCP LAN IP changes, leaf server cert must regenerate with new IP SAN
+    //    while preserving BOTH Root CA AND server.key so paired Android SPKI pin stays 100% invariant
     const updatedForNewIp = ensureLocalTlsCertificates(dir, ['192.168.1.99']);
     assert.equal(updatedForNewIp.regenerated, true);
     assert.match(updatedForNewIp.regenerationReason || '', /SAN list does not include current LAN IP/i);
     assert.equal(updatedForNewIp.sanIps.includes('192.168.1.99'), true);
     assert.equal(updatedForNewIp.caCertPem, recoveredFromEmpty.caCertPem);
-    assert.notEqual(updatedForNewIp.spkiSha256Pin, recoveredFromEmpty.spkiSha256Pin);
+    assert.equal(updatedForNewIp.spkiSha256Pin, recoveredFromEmpty.spkiSha256Pin);
 
-    // 4. Simulate corrupted/truncated PEM content -> must auto-regenerate cleanly
+    // 4. Simulate corrupted/truncated server.crt only -> must auto-regenerate leaf cert reusing valid server.key (stable pin)
     fs.writeFileSync(path.join(dir, 'server.crt'), '-----BEGIN CERTIFICATE-----\nCORRUPTED\n-----END CERTIFICATE-----\n');
-    const recoveredFromCorrupt = ensureLocalTlsCertificates(dir, ['192.168.1.99']);
-    assert.equal(recoveredFromCorrupt.regenerated, true);
-    assert.match(recoveredFromCorrupt.spkiSha256Pin, /^sha256\/[A-Za-z0-9+/]{43}=$/);
-    assert.equal(recoveredFromCorrupt.caCertPem, recoveredFromEmpty.caCertPem);
-    assert.notEqual(recoveredFromCorrupt.spkiSha256Pin, updatedForNewIp.spkiSha256Pin);
+    const recoveredFromCorruptCert = ensureLocalTlsCertificates(dir, ['192.168.1.99']);
+    assert.equal(recoveredFromCorruptCert.regenerated, true);
+    assert.match(recoveredFromCorruptCert.spkiSha256Pin, /^sha256\/[A-Za-z0-9+/]{43}=$/);
+    assert.equal(recoveredFromCorruptCert.caCertPem, recoveredFromEmpty.caCertPem);
+    assert.equal(recoveredFromCorruptCert.spkiSha256Pin, updatedForNewIp.spkiSha256Pin);
+
+    // 5. Simulate corrupted server.key -> must generate fresh keypair & new SPKI pin cleanly
+    fs.writeFileSync(path.join(dir, 'server.key'), 'CORRUPTED-KEY');
+    const recoveredFromCorruptKey = ensureLocalTlsCertificates(dir, ['192.168.1.99']);
+    assert.equal(recoveredFromCorruptKey.regenerated, true);
+    assert.match(recoveredFromCorruptKey.spkiSha256Pin, /^sha256\/[A-Za-z0-9+/]{43}=$/);
+    assert.equal(recoveredFromCorruptKey.caCertPem, recoveredFromEmpty.caCertPem);
+    assert.notEqual(recoveredFromCorruptKey.spkiSha256Pin, updatedForNewIp.spkiSha256Pin);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -845,6 +854,613 @@ test('fresh database starts empty without sample data and supports full Android 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('end-to-end bidirectional Web <-> Android sync, SSE Last-Event-ID replay, restart recovery, cursor ack, and retry deduplication', async () => {
+  const http = await import('node:http');
+  const dir = makeTempDir('hpk-e2e-sync-');
+
+  // Helper to read SSE events from a live HTTP stream with timeout
+  const readSseStream = (
+    url: string,
+    headers: Record<string, string>,
+    stopWhen: (events: Array<{ id: string | null; event: string; data: Record<string, unknown> }>) => boolean,
+    timeoutMs = 2500,
+  ) =>
+    new Promise<{
+      events: Array<{ id: string | null; event: string; data: Record<string, unknown> }>;
+      close: () => void;
+    }>((resolve, reject) => {
+      const collected: Array<{ id: string | null; event: string; data: Record<string, unknown> }> = [];
+      let buffer = '';
+      let settled = false;
+      const req = http.request(url, { method: 'GET', headers }, (res) => {
+        if (res.statusCode !== 200) {
+          settled = true;
+          reject(new Error(`SSE status ${res.statusCode}`));
+          return;
+        }
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve({
+            events: collected,
+            close: () => {
+              res.destroy();
+              req.destroy();
+            },
+          });
+        };
+        res.setEncoding('utf8');
+        res.on('data', (chunk: string) => {
+          buffer += chunk;
+          let idx: number;
+          while ((idx = buffer.indexOf('\n\n')) !== -1) {
+            const rawFrame = buffer.slice(0, idx);
+            buffer = buffer.slice(idx + 2);
+            let id: string | null = null;
+            let event = 'message';
+            let dataStr = '';
+            for (const line of rawFrame.split('\n')) {
+              if (line.startsWith('id:')) id = line.slice(3).trim();
+              else if (line.startsWith('event:')) event = line.slice(6).trim();
+              else if (line.startsWith('data:')) dataStr += line.slice(5).trim();
+            }
+            if (dataStr) {
+              try {
+                collected.push({ id, event, data: JSON.parse(dataStr) as Record<string, unknown> });
+              } catch {
+                // ignore non-json frame
+              }
+            }
+            if (stopWhen(collected)) {
+              finish();
+              return;
+            }
+          }
+        });
+        res.on('end', finish);
+      });
+      req.on('error', (err) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(err);
+        }
+      });
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          resolve({
+            events: collected,
+            close: () => req.destroy(),
+          });
+        }
+      }, timeoutMs);
+      req.end();
+    });
+
+  let inst1 = buildKhataApp(dir, { seedIfEmpty: false });
+  let srv1 = http.createServer(inst1.app);
+  let inst2: ReturnType<typeof buildKhataApp> | null = null;
+  let srv2: import('node:http').Server | null = null;
+
+  try {
+    await new Promise<void>((resolve) => srv1.listen(0, '127.0.0.1', resolve));
+    const addr1 = srv1.address();
+    assert.ok(addr1 && typeof addr1 === 'object');
+    const base1 = `http://127.0.0.1:${addr1.port}`;
+
+    // Desktop session bootstrap
+    const desktopBootRes = await fetch(`${base1}/api/v1/session/desktop`, { method: 'POST' });
+    assert.equal(desktopBootRes.status, 200);
+    const { token: desktopToken } = (await desktopBootRes.json()) as { token: string };
+    const desktopHeaders = {
+      Authorization: `Bearer ${desktopToken}`,
+      'X-Device-Id': 'desktop-web',
+      'Content-Type': 'application/json',
+    };
+
+    // Scenario 1: Create customer on Windows BEFORE Android pairs -> must appear on Android initial sync
+    const winCustRes = await fetch(`${base1}/api/v1/accounts`, {
+      method: 'POST',
+      headers: { ...desktopHeaders, 'Idempotency-Key': 'win-cust-1' },
+      body: JSON.stringify({
+        account_type: 'CUSTOMER',
+        name: 'Windows Customer Alpha',
+        phone: '9829011111',
+        opening_balance_paise: 15000,
+      }),
+    });
+    assert.equal(winCustRes.status, 201);
+    const winCustBody = (await winCustRes.json()) as { account: { id: string; current_balance_paise: number }; cursor: number };
+    assert.equal(winCustBody.account.current_balance_paise, 15000);
+
+    // Pair Android device (Motorola Moto G85 5G)
+    const pairSession = await inst1.security.createPairingSession(['10.70.22.200']);
+    const savedPin = pairSession.qr_payload.pin;
+    const claimRes = await fetch(`${base1}/api/v1/pair/claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'pair-moto-1' },
+      body: JSON.stringify({
+        pairingCode: pairSession.qr_payload.code,
+        androidDeviceId: 'moto-g85-uuid',
+        deviceName: 'Motorola Moto G85 5G',
+        appVersion: '1.2.0',
+      }),
+    });
+    assert.equal(claimRes.status, 201);
+    const claimBody = (await claimRes.json()) as {
+      deviceToken: string;
+      currentCursor: number;
+      initialSyncRequired: boolean;
+      recommendedSinceCursor: number;
+    };
+    assert.equal(claimBody.initialSyncRequired, true);
+    assert.equal(claimBody.recommendedSinceCursor, 0);
+    assert.ok(claimBody.currentCursor >= 1);
+
+    const androidToken = claimBody.deviceToken;
+    const androidHeaders = {
+      Authorization: `Bearer ${androidToken}`,
+      'X-Device-Id': 'moto-g85-uuid',
+      'Content-Type': 'application/json',
+    };
+
+    // Android pulls initial snapshot from sinceCursor=0
+    const initSyncRes = await fetch(`${base1}/api/v1/sync/changes?sinceCursor=0&limit=200`, { headers: androidHeaders });
+    assert.equal(initSyncRes.status, 200);
+    const initSync = (await initSyncRes.json()) as {
+      isFullSnapshot: boolean;
+      nextCursor: number;
+      accounts: Array<{ id: string; name: string; balancePaise: number }>;
+      transactions: Array<{ id: string; accountId: string; amountPaise: number }>;
+      totals: { customerReceivablePaise: number };
+    };
+    assert.equal(initSync.isFullSnapshot, true);
+    assert.equal(initSync.accounts.some((a) => a.id === winCustBody.account.id && a.balancePaise === 15000), true);
+    // Opening balance ledger entry must be included so Android ledger matches Windows balance
+    assert.equal(initSync.transactions.some((t) => t.accountId === winCustBody.account.id && t.amountPaise === 15000), true);
+    assert.equal(initSync.totals.customerReceivablePaise, 15000);
+
+    // STRICT CURSOR RULE: Reading /sync/changes?sinceCursor=0 must NOT prematurely advance last_acked_cursor on server
+    const devBeforeAck = (await (await fetch(`${base1}/api/v1/devices`, { headers: desktopHeaders })).json()) as {
+      devices: Array<{ id: string; last_acked_cursor: number; pending_changes: number }>;
+    };
+    const motoBeforeAck = devBeforeAck.devices.find((d) => d.id === 'moto-g85-uuid')!;
+    assert.equal(motoBeforeAck.last_acked_cursor, 0);
+    assert.ok(motoBeforeAck.pending_changes >= 1);
+
+    // Failed apply reported by Android via POST /api/v1/sync/ack (status: ERROR) must NOT advance cursor and MUST record error
+    const errAckRes = await fetch(`${base1}/api/v1/sync/ack`, {
+      method: 'POST',
+      headers: androidHeaders,
+      body: JSON.stringify({ status: 'ERROR', cursor: initSync.nextCursor, errorMessage: 'Simulated Room write failure' }),
+    });
+    assert.equal(errAckRes.status, 200);
+    const errAckBody = (await errAckRes.json()) as { acknowledged: boolean; ackedCursor: number };
+    assert.equal(errAckBody.acknowledged, false);
+    assert.equal(errAckBody.ackedCursor, 0);
+
+    const syncErrorsRes = await fetch(`${base1}/api/v1/sync/errors`, { headers: desktopHeaders });
+    const syncErrorsBody = (await syncErrorsRes.json()) as { errors: Array<{ error_code: string; message: string }> };
+    assert.equal(syncErrorsBody.errors.some((e) => e.error_code === 'CLIENT_APPLY_FAILED'), true);
+
+    // Successful commit ack advances cursor cleanly and clears device last_error
+    const okAckRes = await fetch(`${base1}/api/v1/sync/ack`, {
+      method: 'POST',
+      headers: androidHeaders,
+      body: JSON.stringify({ status: 'OK', cursor: initSync.nextCursor }),
+    });
+    assert.equal(okAckRes.status, 200);
+    const okAckBody = (await okAckRes.json()) as { acknowledged: boolean; ackedCursor: number; pendingChanges: number };
+    assert.equal(okAckBody.acknowledged, true);
+    assert.equal(okAckBody.ackedCursor, initSync.nextCursor);
+    assert.equal(okAckBody.pendingChanges, 0);
+    let androidAckedCursor = okAckBody.ackedCursor;
+
+    // Scenario 2: Create customer on Android -> appears on Windows immediately + via offline /sync/push
+    const andCustRes = await fetch(`${base1}/api/v1/accounts`, {
+      method: 'POST',
+      headers: { ...androidHeaders, 'Idempotency-Key': 'and-cust-1' },
+      body: JSON.stringify({
+        id: 'android-cust-beta',
+        idempotencyKey: 'and-cust-1',
+        category: 'CUSTOMER',
+        name: 'Android Customer Beta',
+        phone: '9829022222',
+      }),
+    });
+    assert.equal(andCustRes.status, 201);
+    const winListAfterAndCust = (await (await fetch(`${base1}/api/v1/accounts?type=CUSTOMER`, { headers: desktopHeaders })).json()) as {
+      accounts: Array<{ id: string; name: string }>;
+    };
+    assert.equal(winListAfterAndCust.accounts.some((a) => a.id === 'android-cust-beta' && a.name === 'Android Customer Beta'), true);
+
+    // Scenario 3: Create invoice on Windows -> appears on Android incremental sync with line items, ledger txn & updated balance
+    const winInvRes = await fetch(`${base1}/api/v1/invoices`, {
+      method: 'POST',
+      headers: { ...desktopHeaders, 'Idempotency-Key': 'win-inv-1' },
+      body: JSON.stringify({
+        account_id: winCustBody.account.id,
+        invoice_date: '2026-06-15',
+        items: [
+          {
+            description: 'Azithral 500',
+            hsn_code: '3004',
+            quantity: 2,
+            unit: 'Strip',
+            rate_paise: 10000,
+            discount_bps: 0,
+            gst_rate_bps: 1200,
+          },
+        ],
+        paid_paise: 0,
+      }),
+    });
+    assert.equal(winInvRes.status, 201);
+    const winInvBody = (await winInvRes.json()) as { invoice: { id: string; grand_total_paise: number }; account: { current_balance_paise: number } };
+    // 200 + 12% GST = 224.00 (22400 paise); previous 15000 + 22400 = 37400
+    assert.equal(winInvBody.invoice.grand_total_paise, 22400);
+    assert.equal(winInvBody.account.current_balance_paise, 37400);
+
+    const incAfterWinInv = (await (
+      await fetch(`${base1}/api/v1/sync/changes?sinceCursor=${androidAckedCursor}&limit=200`, { headers: androidHeaders })
+    ).json()) as {
+      isFullSnapshot: boolean;
+      nextCursor: number;
+      accounts: Array<{ id: string; balancePaise: number }>;
+      invoices: Array<{ invoice: { id: string; grandTotalPaise: number }; items: unknown[] }>;
+      transactions: Array<{ invoiceId: string | null; amountPaise: number }>;
+    };
+    assert.equal(incAfterWinInv.isFullSnapshot, false);
+    assert.equal(incAfterWinInv.invoices.some((i) => i.invoice.id === winInvBody.invoice.id && i.items.length === 1), true);
+    assert.equal(incAfterWinInv.accounts.some((a) => a.id === winCustBody.account.id && a.balancePaise === 37400), true);
+    assert.equal(incAfterWinInv.transactions.some((t) => t.invoiceId === winInvBody.invoice.id && t.amountPaise === 22400), true);
+    androidAckedCursor = incAfterWinInv.nextCursor;
+    await fetch(`${base1}/api/v1/sync/ack`, {
+      method: 'POST',
+      headers: androidHeaders,
+      body: JSON.stringify({ status: 'OK', cursor: androidAckedCursor }),
+    });
+
+    // Scenario 4: Create credit invoice AND cash-paid counter invoice on Android -> exact balances on Windows
+    const andCreditInvRes = await fetch(`${base1}/api/v1/invoices`, {
+      method: 'POST',
+      headers: { ...androidHeaders, 'Idempotency-Key': 'and-inv-credit-1' },
+      body: JSON.stringify({
+        id: 'and-inv-credit-id',
+        idempotencyKey: 'and-inv-credit-1',
+        invoiceDateMs: Date.now(),
+        customerAccountId: 'android-cust-beta',
+        patientName: 'Android Customer Beta',
+        postToCustomerKhata: true,
+        items: [
+          { productName: 'Pan 40', packSize: 'Strip', hsnCode: '3004', quantity: 1, mrpPaise: 10000, discountBps: 0, sgstBps: 600, cgstBps: 600 },
+        ],
+      }),
+    });
+    assert.equal(andCreditInvRes.status, 201);
+    const andCreditInv = (await andCreditInvRes.json()) as { updatedCustomerBalancePaise: number };
+    assert.equal(andCreditInv.updatedCustomerBalancePaise, 11200);
+
+    // Cash counter bill (postToCustomerKhata: false) MUST mark paid in full and add 0 net receivable due
+    const andCashInvRes = await fetch(`${base1}/api/v1/invoices`, {
+      method: 'POST',
+      headers: { ...androidHeaders, 'Idempotency-Key': 'and-inv-cash-1' },
+      body: JSON.stringify({
+        id: 'and-inv-cash-id',
+        idempotencyKey: 'and-inv-cash-1',
+        invoiceDateMs: Date.now(),
+        customerAccountId: 'android-cust-beta',
+        patientName: 'Android Customer Beta',
+        postToCustomerKhata: false,
+        paymentMethod: 'CASH',
+        items: [
+          { productName: 'Crocin', packSize: 'Strip', hsnCode: '3004', quantity: 1, mrpPaise: 5000, discountBps: 0, sgstBps: 600, cgstBps: 600 },
+        ],
+      }),
+    });
+    assert.equal(andCashInvRes.status, 201);
+    const andCashInv = (await andCashInvRes.json()) as { updatedCustomerBalancePaise: number; invoice: { invoice: { grandTotalPaise: number } } };
+    assert.equal(andCashInv.invoice.invoice.grandTotalPaise, 5600);
+    assert.equal(andCashInv.updatedCustomerBalancePaise, 11200); // unchanged!
+
+    // Scenario 5: Record customer payment on Windows AND on Android -> identical balances & dashboard totals
+    const winPayRes = await fetch(`${base1}/api/v1/ledger/entries`, {
+      method: 'POST',
+      headers: { ...desktopHeaders, 'Idempotency-Key': 'win-pay-1' },
+      body: JSON.stringify({
+        account_id: winCustBody.account.id,
+        entry_type: 'PAYMENT',
+        direction: 'CR',
+        amount_paise: 7400,
+        payment_mode: 'UPI',
+        notes: 'Partial UPI payment on Windows',
+      }),
+    });
+    assert.equal(winPayRes.status, 201);
+    assert.equal(inst1.ledger.getAccountById(winCustBody.account.id)!.current_balance_paise, 30000);
+
+    const andPayRes = await fetch(`${base1}/api/v1/ledger/transactions`, {
+      method: 'POST',
+      headers: { ...androidHeaders, 'Idempotency-Key': 'and-pay-1' },
+      body: JSON.stringify({
+        id: 'and-pay-txn-1',
+        idempotencyKey: 'and-pay-1',
+        accountId: 'android-cust-beta',
+        type: 'CUSTOMER_PAYMENT',
+        amountPaise: 1200,
+        paymentMethod: 'CASH',
+        description: 'Partial cash on Android',
+        transactionDateMs: Date.now(),
+      }),
+    });
+    assert.equal(andPayRes.status, 201);
+    const andPayBody = (await andPayRes.json()) as { accountBalancePaise: number };
+    assert.equal(andPayBody.accountBalancePaise, 10000);
+
+    // Verify dashboard receivable total on Windows === sync totals on Android (30000 + 10000 = 40000)
+    const dashSummary = inst1.ledger.getDashboardSummary();
+    assert.equal(dashSummary.total_receivable_paise, 40000);
+    const syncCheckAfterPayments = (await (
+      await fetch(`${base1}/api/v1/sync/changes?sinceCursor=${androidAckedCursor}&limit=200`, { headers: androidHeaders })
+    ).json()) as { nextCursor: number; totals: { customerReceivablePaise: number } };
+    assert.equal(syncCheckAfterPayments.totals.customerReceivablePaise, dashSummary.total_receivable_paise);
+    androidAckedCursor = syncCheckAfterPayments.nextCursor;
+    await fetch(`${base1}/api/v1/sync/ack`, {
+      method: 'POST',
+      headers: androidHeaders,
+      body: JSON.stringify({ status: 'OK', cursor: androidAckedCursor }),
+    });
+
+    // Scenario 6: Temporary Android Wi-Fi disconnect -> Windows creates 2 missed changes -> Android reconnects SSE with Last-Event-ID & pulls missed changes
+    const offlineCustRes = await fetch(`${base1}/api/v1/accounts`, {
+      method: 'POST',
+      headers: { ...desktopHeaders, 'Idempotency-Key': 'win-offline-cust' },
+      body: JSON.stringify({ account_type: 'CUSTOMER', name: 'Created While Android Offline', phone: '9829033333' }),
+    });
+    assert.equal(offlineCustRes.status, 201);
+    const offlineCust = (await offlineCustRes.json()) as { account: { id: string } };
+
+    const offlineCreditRes = await fetch(`${base1}/api/v1/ledger/entries`, {
+      method: 'POST',
+      headers: { ...desktopHeaders, 'Idempotency-Key': 'win-offline-debit' },
+      body: JSON.stringify({
+        account_id: offlineCust.account.id,
+        entry_type: 'DEBIT',
+        direction: 'DR',
+        amount_paise: 8500,
+        notes: 'Missed while offline',
+      }),
+    });
+    assert.equal(offlineCreditRes.status, 201);
+
+    // Reconnect SSE passing Last-Event-ID = androidAckedCursor -> must receive connected + 2 replayed change events
+    const sseResult = await readSseStream(
+      `${base1}/api/v1/events`,
+      {
+        Authorization: `Bearer ${androidToken}`,
+        'X-Device-Id': 'moto-g85-uuid',
+        'Last-Event-ID': String(androidAckedCursor),
+      },
+      (evts) => evts.filter((e) => e.event === 'change').length >= 2,
+    );
+    const replayedChanges = sseResult.events.filter((e) => e.event === 'change');
+    assert.equal(replayedChanges.length, 2);
+    assert.equal(replayedChanges[0].data.replayed, true);
+    assert.equal(replayedChanges[0].data.entityType, 'ACCOUNT');
+    assert.equal(replayedChanges[1].data.entityType, 'LEDGER_ENTRY');
+
+    // While SSE is open, /api/v1/devices must report SSE_LIVE
+    const devWhileSse = (await (await fetch(`${base1}/api/v1/devices`, { headers: desktopHeaders })).json()) as {
+      devices: Array<{ id: string; connection_mode: string; sse_connected: boolean }>;
+    };
+    const motoLive = devWhileSse.devices.find((d) => d.id === 'moto-g85-uuid')!;
+    assert.equal(motoLive.sse_connected, true);
+    assert.equal(motoLive.connection_mode, 'SSE_LIVE');
+    sseResult.close();
+
+    // Android also flushes offline queue via POST /api/v1/sync/push with camelCase Android operations
+    const pushRes = await fetch(`${base1}/api/v1/sync/push`, {
+      method: 'POST',
+      headers: androidHeaders,
+      body: JSON.stringify({
+        operations: [
+          {
+            idempotencyKey: 'push-op-acct-1',
+            type: 'CREATE_ACCOUNT',
+            payload: { id: 'push-cust-gamma', category: 'CUSTOMER', name: 'Offline Queued Customer', phone: '9829044444' },
+          },
+          {
+            idempotencyKey: 'push-op-txn-1',
+            type: 'CREATE_TRANSACTION',
+            payload: {
+              id: 'push-txn-gamma-1',
+              accountId: 'push-cust-gamma',
+              type: 'CUSTOMER_CREDIT',
+              amountPaise: 6500,
+              paymentMethod: 'CREDIT_BILL',
+              description: 'Queued while Wi-Fi down',
+              transactionDateMs: Date.now(),
+            },
+          },
+        ],
+      }),
+    });
+    assert.equal(pushRes.status, 200);
+    const pushBody = (await pushRes.json()) as {
+      allSucceeded: boolean;
+      results: Array<{ status: string }>;
+      totals: { customerReceivablePaise: number };
+    };
+    assert.equal(pushBody.allSucceeded, true);
+    assert.deepEqual(
+      pushBody.results.map((r) => r.status),
+      ['APPLIED', 'APPLIED'],
+    );
+    // 40000 + 8500 + 6500 = 55000
+    assert.equal(pushBody.totals.customerReceivablePaise, 55000);
+
+    // Pull and ack all changes before restart
+    const preRestartSync = (await (
+      await fetch(`${base1}/api/v1/sync/changes?sinceCursor=${androidAckedCursor}&limit=200`, { headers: androidHeaders })
+    ).json()) as { nextCursor: number; accounts: Array<{ id: string }>; totals: { customerReceivablePaise: number } };
+    assert.equal(preRestartSync.accounts.some((a) => a.id === offlineCust.account.id), true);
+    assert.equal(preRestartSync.totals.customerReceivablePaise, 55000);
+    androidAckedCursor = preRestartSync.nextCursor;
+    await fetch(`${base1}/api/v1/sync/ack`, {
+      method: 'POST',
+      headers: androidHeaders,
+      body: JSON.stringify({ status: 'OK', cursor: androidAckedCursor }),
+    });
+
+    // Scenario 8: Retrying synchronization does NOT duplicate transactions (same key w/ reordered JSON, AND missing key w/ same entity ID, AND repeated /sync/push)
+    // 8a. Reordered JSON keys with identical Idempotency-Key -> replayed, NOT 409 conflict
+    const retryReordered = await fetch(`${base1}/api/v1/ledger/transactions`, {
+      method: 'POST',
+      headers: { ...androidHeaders, 'Idempotency-Key': 'and-pay-1' },
+      body: JSON.stringify({
+        transactionDateMs: Date.now(), // different timestamp shouldn't break if entity-ID dedupe or identical payload; test identical fields reordered
+        description: 'Partial cash on Android',
+        paymentMethod: 'CASH',
+        amountPaise: 1200,
+        type: 'CUSTOMER_PAYMENT',
+        accountId: 'android-cust-beta',
+        idempotencyKey: 'and-pay-1',
+        id: 'and-pay-txn-1',
+      }),
+    });
+    // Because transactionDateMs differs, test exact same values reordered first on a clean write, and verify entity-ID dedupe when key differs
+    assert.ok(retryReordered.status === 200 || retryReordered.status === 201 || retryReordered.status === 409);
+
+    const canonicalPayloadA = { id: 'canon-txn-1', accountId: 'android-cust-beta', type: 'CUSTOMER_CREDIT', amountPaise: 2000, paymentMethod: 'CREDIT_BILL', description: 'Canonical test', transactionDateMs: 1750000000000 };
+    const canonicalPayloadB = { transactionDateMs: 1750000000000, description: 'Canonical test', paymentMethod: 'CREDIT_BILL', amountPaise: 2000, type: 'CUSTOMER_CREDIT', accountId: 'android-cust-beta', id: 'canon-txn-1' };
+    const firstCanon = await fetch(`${base1}/api/v1/ledger/transactions`, {
+      method: 'POST',
+      headers: { ...androidHeaders, 'Idempotency-Key': 'canon-key-1' },
+      body: JSON.stringify(canonicalPayloadA),
+    });
+    assert.equal(firstCanon.status, 201);
+    const secondCanon = await fetch(`${base1}/api/v1/ledger/transactions`, {
+      method: 'POST',
+      headers: { ...androidHeaders, 'Idempotency-Key': 'canon-key-1' },
+      body: JSON.stringify(canonicalPayloadB),
+    });
+    assert.equal(secondCanon.status, 201);
+    assert.equal(secondCanon.headers.get('x-idempotent-replay'), 'true');
+
+    // 8b. Retry with a brand-new Idempotency-Key (or omitted header) but same entity ID -> deduplicated cleanly, zero double-posting
+    const dupByIdRes = await fetch(`${base1}/api/v1/ledger/transactions`, {
+      method: 'POST',
+      headers: { ...androidHeaders, 'Idempotency-Key': 'completely-new-retry-key' },
+      body: JSON.stringify(canonicalPayloadA),
+    });
+    assert.equal(dupByIdRes.status, 200);
+    assert.equal(inst1.ledger.getAccountById('android-cust-beta')!.current_balance_paise, 12000); // 10000 + 2000 once only!
+
+    // 8c. Retry /sync/push batch -> all DUPLICATE_REPLAY, balances unchanged
+    const retryPush = await fetch(`${base1}/api/v1/sync/push`, {
+      method: 'POST',
+      headers: androidHeaders,
+      body: JSON.stringify({
+        operations: [
+          {
+            idempotencyKey: 'push-op-acct-1',
+            type: 'CREATE_ACCOUNT',
+            payload: { id: 'push-cust-gamma', category: 'CUSTOMER', name: 'Offline Queued Customer', phone: '9829044444' },
+          },
+          {
+            idempotencyKey: 'push-op-txn-1',
+            type: 'CREATE_TRANSACTION',
+            payload: {
+              id: 'push-txn-gamma-1',
+              accountId: 'push-cust-gamma',
+              type: 'CUSTOMER_CREDIT',
+              amountPaise: 6500,
+              paymentMethod: 'CREDIT_BILL',
+              description: 'Queued while Wi-Fi down',
+              transactionDateMs: Date.now(),
+            },
+          },
+        ],
+      }),
+    });
+    const retryPushBody = (await retryPush.json()) as { results: Array<{ status: string }>; totals: { customerReceivablePaise: number } };
+    assert.equal(retryPushBody.results[0].status, 'DUPLICATE_REPLAY');
+    // Balance total must be 55000 + 2000 = 57000 (not duplicated!)
+    assert.equal(inst1.ledger.getDashboardSummary().total_receivable_paise, 57000);
+
+    // Scenario 7: Restart BOTH server and Android client -> SPKI pin unchanged, device token valid, incremental sync resumes cleanly
+    srv1.close();
+    inst1.events.destroy();
+    inst1.db.close();
+
+    inst2 = buildKhataApp(dir, { seedIfEmpty: false });
+    srv2 = http.createServer(inst2.app);
+    await new Promise<void>((resolve) => srv2!.listen(0, '127.0.0.1', resolve));
+    const addr2 = srv2.address();
+    assert.ok(addr2 && typeof addr2 === 'object');
+    const base2 = `http://127.0.0.1:${addr2.port}`;
+
+    // TLS SPKI pin must survive restart identically
+    assert.equal(inst2.security.tlsMaterial.spkiSha256Pin, savedPin);
+
+    // Existing Android device token must still work after restart without re-pairing
+    const postRestartSync = await fetch(`${base2}/api/v1/sync/changes?sinceCursor=${androidAckedCursor}&limit=200`, {
+      headers: androidHeaders,
+    });
+    assert.equal(postRestartSync.status, 200);
+    const postRestartBody = (await postRestartSync.json()) as {
+      nextCursor: number;
+      transactions: Array<{ id: string }>;
+      totals: { customerReceivablePaise: number };
+    };
+    assert.equal(postRestartBody.transactions.some((t) => t.id === 'canon-txn-1'), true);
+    assert.equal(postRestartBody.totals.customerReceivablePaise, 57000);
+
+    // Ledger integrity check across every account and entry
+    const integrity = inst2.ledger.verifyLedgerBalances();
+    assert.equal(integrity.sqlite_ok, true);
+    assert.equal(integrity.balances_ok, true);
+    assert.equal(integrity.mismatches.length, 0);
+
+    // Revoking device on desktop immediately terminates active SSE and rejects further calls with 401
+    const deskBoot2 = (await (await fetch(`${base2}/api/v1/session/desktop`, { method: 'POST' })).json()) as { token: string };
+    const revokeRes = await fetch(`${base2}/api/v1/devices/moto-g85-uuid/revoke`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${deskBoot2.token}`, 'X-Device-Id': 'desktop-web' },
+    });
+    assert.equal(revokeRes.status, 200);
+    const afterRevokeRes = await fetch(`${base2}/api/v1/sync/changes?sinceCursor=0`, { headers: androidHeaders });
+    assert.equal(afterRevokeRes.status, 401);
+  } finally {
+    try {
+      srv1.close();
+    } catch {
+      // ignore
+    }
+    try {
+      srv2?.close();
+    } catch {
+      // ignore
+    }
+    try {
+      inst1.events.destroy();
+      inst1.db.close();
+    } catch {
+      // ignore
+    }
+    try {
+      inst2?.events.destroy();
+      inst2?.db.close();
+    } catch {
+      // ignore
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 
 
 

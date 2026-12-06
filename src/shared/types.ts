@@ -155,8 +155,27 @@ export interface PairedDevice {
   paired_at: string;
   last_seen_at: string | null;
   last_cursor: number;
+  last_acked_cursor?: number;
+  last_sync_at?: string | null;
+  last_error?: string | null;
+  last_error_at?: string | null;
   revoked_at: string | null;
   is_online?: boolean;
+  sse_connected?: boolean;
+  recently_active?: boolean;
+  connection_mode?: 'SSE_LIVE' | 'REST_ACTIVE' | 'STANDBY' | 'REVOKED';
+  pending_changes?: number;
+}
+
+export interface SyncErrorRecord {
+  id: number;
+  device_id: string | null;
+  method: string;
+  path: string;
+  status_code: number;
+  error_code: string;
+  message: string;
+  created_at: string;
 }
 
 export interface PairingQrPayload {

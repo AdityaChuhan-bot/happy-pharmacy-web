@@ -16,6 +16,7 @@ import type {
   PairingSessionResponse,
   PaymentMode,
   PreparedMessage,
+  SyncErrorRecord,
 } from '../shared/types';
 import type { MessageTemplateType } from '../shared/messaging';
 
@@ -389,6 +390,7 @@ export const api = {
     apiFetch<{ since: number; latest_cursor: number; has_more: boolean; changes: ChangeLogEvent[] }>(
       `/sync/changes?since=${since}&limit=50`,
     ),
+  getSyncErrors: () => apiFetch<{ errors: SyncErrorRecord[] }>('/sync/errors'),
 
   listMigrationRuns: () =>
     apiFetch<{

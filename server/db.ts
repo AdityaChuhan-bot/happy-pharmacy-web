@@ -86,6 +86,71 @@ export class KhataDatabase {
     return Number(res.lastInsertRowid);
   }
 
+  public recordSyncError(params: {
+    deviceId: string | null;
+    method: string;
+    path: string;
+    statusCode: number;
+    errorCode: string;
+    message: string;
+  }): void {
+    try {
+      const now = new Date().toISOString();
+      const safeMessage = String(params.message || 'Synchronization error').slice(0, 500);
+      this.db
+        .prepare(
+          `INSERT INTO sync_errors (device_id, method, path, status_code, error_code, message, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          params.deviceId,
+          params.method,
+          params.path.slice(0, 200),
+          params.statusCode,
+          String(params.errorCode || 'SYNC_ERROR').slice(0, 64),
+          safeMessage,
+          now,
+        );
+      if (params.deviceId && params.deviceId !== 'desktop-web') {
+        this.db
+          .prepare('UPDATE paired_devices SET last_error = ?, last_error_at = ? WHERE id = ?')
+          .run(`[${params.errorCode}] ${safeMessage}`, now, params.deviceId);
+      }
+      // Keep sync_errors table bounded to latest 100 entries
+      this.db
+        .prepare(
+          `DELETE FROM sync_errors WHERE id NOT IN (SELECT id FROM sync_errors ORDER BY id DESC LIMIT 100)`,
+        )
+        .run();
+    } catch {
+      // Never throw from error logging
+    }
+  }
+
+  public listRecentSyncErrors(limit = 25): Array<{
+    id: number;
+    device_id: string | null;
+    method: string;
+    path: string;
+    status_code: number;
+    error_code: string;
+    message: string;
+    created_at: string;
+  }> {
+    return this.db
+      .prepare('SELECT * FROM sync_errors ORDER BY id DESC LIMIT ?')
+      .all(Math.max(1, Math.min(100, limit))) as Array<{
+      id: number;
+      device_id: string | null;
+      method: string;
+      path: string;
+      status_code: number;
+      error_code: string;
+      message: string;
+      created_at: string;
+    }>;
+  }
+
   private initSchema(): void {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS business_settings (
@@ -244,8 +309,24 @@ export class KhataDatabase {
         paired_at TEXT NOT NULL,
         last_seen_at TEXT,
         last_cursor INTEGER NOT NULL DEFAULT 0,
+        last_acked_cursor INTEGER NOT NULL DEFAULT 0,
+        last_sync_at TEXT,
+        last_error TEXT,
+        last_error_at TEXT,
         revoked_at TEXT
       );
+
+      CREATE TABLE IF NOT EXISTS sync_errors (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        device_id TEXT,
+        method TEXT NOT NULL,
+        path TEXT NOT NULL,
+        status_code INTEGER NOT NULL,
+        error_code TEXT NOT NULL,
+        message TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_sync_errors_created ON sync_errors(created_at DESC);
 
       CREATE TABLE IF NOT EXISTS pairing_sessions (
         code TEXT PRIMARY KEY,
@@ -285,6 +366,24 @@ export class KhataDatabase {
         updated_at TEXT NOT NULL
       );
     `);
+
+    // Backward-compatible column migrations for existing databases
+    const pairedCols = new Set(
+      (this.db.prepare('PRAGMA table_info(paired_devices)').all() as Array<{ name: string }>).map((c) => c.name),
+    );
+    if (!pairedCols.has('last_acked_cursor')) {
+      this.db.exec('ALTER TABLE paired_devices ADD COLUMN last_acked_cursor INTEGER NOT NULL DEFAULT 0');
+      this.db.exec('UPDATE paired_devices SET last_acked_cursor = last_cursor WHERE last_acked_cursor = 0 AND last_cursor > 0');
+    }
+    if (!pairedCols.has('last_sync_at')) {
+      this.db.exec('ALTER TABLE paired_devices ADD COLUMN last_sync_at TEXT');
+    }
+    if (!pairedCols.has('last_error')) {
+      this.db.exec('ALTER TABLE paired_devices ADD COLUMN last_error TEXT');
+    }
+    if (!pairedCols.has('last_error_at')) {
+      this.db.exec('ALTER TABLE paired_devices ADD COLUMN last_error_at TEXT');
+    }
 
     const settingsExists = this.db.prepare('SELECT id FROM business_settings WHERE id = 1').get();
     if (!settingsExists) {

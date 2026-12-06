@@ -119,6 +119,20 @@ function validateCaOnly(caCertPath: string, caKeyPath: string): { caCertPem: str
   }
 }
 
+function validateServerKeyOnly(serverKeyPath: string): { serverKeyPem: string } | null {
+  try {
+    if (!fs.existsSync(serverKeyPath) || fs.statSync(serverKeyPath).size === 0) return null;
+    const serverKeyPem = fs.readFileSync(serverKeyPath, 'utf8');
+    if (!hasValidPrivateKeyPemBoundaries(serverKeyPem)) return null;
+    // Validate that Node crypto and node-forge can both parse the private key cleanly
+    crypto.createPrivateKey(serverKeyPem);
+    forge.pki.privateKeyFromPem(serverKeyPem);
+    return { serverKeyPem };
+  } catch {
+    return null;
+  }
+}
+
 function validateAndParseTlsMaterial(params: {
   caCertPath: string;
   caKeyPath: string;
@@ -137,8 +151,14 @@ function validateAndParseTlsMaterial(params: {
       sanIps: string[];
       validToIso: string;
     }
-  | { ok: false; reason: string; reusableCa: { caCertPem: string; caKeyPem: string } | null } {
+  | {
+      ok: false;
+      reason: string;
+      reusableCa: { caCertPem: string; caKeyPem: string } | null;
+      reusableServerKey: { serverKeyPem: string } | null;
+    } {
   const reusableCa = validateCaOnly(params.caCertPath, params.caKeyPath);
+  const reusableServerKey = validateServerKeyOnly(params.serverKeyPath);
 
   const requiredFiles: Array<[string, string]> = [
     ['happy-pharmacy-root-ca.crt', params.caCertPath],
@@ -149,11 +169,11 @@ function validateAndParseTlsMaterial(params: {
 
   for (const [label, filePath] of requiredFiles) {
     if (!fs.existsSync(filePath)) {
-      return { ok: false, reason: `missing ${label}`, reusableCa };
+      return { ok: false, reason: `missing ${label}`, reusableCa, reusableServerKey };
     }
     const stat = fs.statSync(filePath);
     if (!stat.isFile() || stat.size === 0) {
-      return { ok: false, reason: `empty (0-byte) ${label}`, reusableCa };
+      return { ok: false, reason: `empty (0-byte) ${label}`, reusableCa, reusableServerKey };
     }
   }
 
@@ -168,20 +188,25 @@ function validateAndParseTlsMaterial(params: {
     serverCertPem = fs.readFileSync(params.serverCertPath, 'utf8');
     serverKeyPem = fs.readFileSync(params.serverKeyPath, 'utf8');
   } catch (err) {
-    return { ok: false, reason: `unreadable certificate files (${(err as Error).message})`, reusableCa };
+    return {
+      ok: false,
+      reason: `unreadable certificate files (${(err as Error).message})`,
+      reusableCa,
+      reusableServerKey,
+    };
   }
 
   if (!hasValidCertPemBoundaries(caCertPem)) {
-    return { ok: false, reason: 'invalid PEM header/footer in happy-pharmacy-root-ca.crt', reusableCa: null };
+    return { ok: false, reason: 'invalid PEM header/footer in happy-pharmacy-root-ca.crt', reusableCa: null, reusableServerKey };
   }
   if (!hasValidPrivateKeyPemBoundaries(caKeyPem)) {
-    return { ok: false, reason: 'invalid PEM header/footer in happy-pharmacy-root-ca.key', reusableCa: null };
+    return { ok: false, reason: 'invalid PEM header/footer in happy-pharmacy-root-ca.key', reusableCa: null, reusableServerKey };
   }
   if (!hasValidCertPemBoundaries(serverCertPem)) {
-    return { ok: false, reason: 'invalid PEM header/footer in server.crt', reusableCa };
+    return { ok: false, reason: 'invalid PEM header/footer in server.crt', reusableCa, reusableServerKey };
   }
   if (!hasValidPrivateKeyPemBoundaries(serverKeyPem)) {
-    return { ok: false, reason: 'invalid PEM header/footer in server.key', reusableCa };
+    return { ok: false, reason: 'invalid PEM header/footer in server.key', reusableCa, reusableServerKey: null };
   }
 
   try {
@@ -191,13 +216,13 @@ function validateAndParseTlsMaterial(params: {
     const serverKeyObj = crypto.createPrivateKey(serverKeyPem);
 
     if (!caX509.checkPrivateKey(caKeyObj)) {
-      return { ok: false, reason: 'root CA certificate does not match private key', reusableCa: null };
+      return { ok: false, reason: 'root CA certificate does not match private key', reusableCa: null, reusableServerKey };
     }
     if (!serverX509.checkPrivateKey(serverKeyObj)) {
-      return { ok: false, reason: 'server certificate does not match server private key', reusableCa };
+      return { ok: false, reason: 'server certificate does not match server private key', reusableCa, reusableServerKey };
     }
     if (!serverX509.verify(caX509.publicKey)) {
-      return { ok: false, reason: 'server certificate is not signed by local root CA', reusableCa };
+      return { ok: false, reason: 'server certificate is not signed by local root CA', reusableCa, reusableServerKey };
     }
 
     const nowMs = Date.now();
@@ -207,10 +232,10 @@ function validateAndParseTlsMaterial(params: {
     const oneDayMs = 24 * 60 * 60 * 1000;
 
     if (Number.isNaN(serverNotBefore) || Number.isNaN(serverNotAfter) || Number.isNaN(caNotAfter)) {
-      return { ok: false, reason: 'unparseable certificate validity dates', reusableCa };
+      return { ok: false, reason: 'unparseable certificate validity dates', reusableCa, reusableServerKey };
     }
     if (nowMs < serverNotBefore || nowMs >= serverNotAfter - oneDayMs || nowMs >= caNotAfter - oneDayMs) {
-      return { ok: false, reason: 'certificate is expired or expiring within 24 hours', reusableCa };
+      return { ok: false, reason: 'certificate is expired or expiring within 24 hours', reusableCa, reusableServerKey };
     }
 
     const sanIps = extractSanIpAddresses(serverX509);
@@ -221,6 +246,7 @@ function validateAndParseTlsMaterial(params: {
         ok: false,
         reason: `server certificate SAN list does not include current LAN IP(s): ${missingLanIps.join(', ')}`,
         reusableCa,
+        reusableServerKey,
       };
     }
 
@@ -242,7 +268,12 @@ function validateAndParseTlsMaterial(params: {
       validToIso: new Date(serverNotAfter).toISOString(),
     };
   } catch (err) {
-    return { ok: false, reason: `malformed X.509 or private key (${(err as Error).message})`, reusableCa };
+    return {
+      ok: false,
+      reason: `malformed X.509 or private key (${(err as Error).message})`,
+      reusableCa,
+      reusableServerKey,
+    };
   }
 }
 
@@ -343,17 +374,35 @@ export function ensureLocalTlsCertificates(certsDir: string, lanIpsOverride?: st
     writeFileAtomic(caKeyPath, caKeyPem, 0o600);
   }
 
-  for (const filePath of [serverCertPath, serverKeyPath]) {
+  let serverPublicKeyForge: forge.pki.rsa.PublicKey;
+  let serverKeyPem: string;
+
+  if (existing.reusableServerKey) {
+    // Preserve existing valid server RSA keypair so SPKI SHA-256 pin remains stable across DHCP LAN IP changes
+    serverKeyPem = existing.reusableServerKey.serverKeyPem;
+    const existingPrivateKey = forge.pki.privateKeyFromPem(serverKeyPem) as forge.pki.rsa.PrivateKey;
+    serverPublicKeyForge = forge.pki.setRsaPublicKey(existingPrivateKey.n, existingPrivateKey.e);
     try {
-      if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+      if (fs.existsSync(serverCertPath)) fs.unlinkSync(serverCertPath);
     } catch {
       // atomic write will overwrite
     }
+  } else {
+    for (const filePath of [serverCertPath, serverKeyPath]) {
+      try {
+        if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+      } catch {
+        // atomic write will overwrite
+      }
+    }
+    const serverKeys = forge.pki.rsa.generateKeyPair(2048);
+    serverPublicKeyForge = serverKeys.publicKey;
+    serverKeyPem = forge.pki.privateKeyToPem(serverKeys.privateKey);
+    writeFileAtomic(serverKeyPath, serverKeyPem, 0o600);
   }
 
-  const serverKeys = forge.pki.rsa.generateKeyPair(2048);
   const serverCert = forge.pki.createCertificate();
-  serverCert.publicKey = serverKeys.publicKey;
+  serverCert.publicKey = serverPublicKeyForge;
   serverCert.serialNumber = crypto.randomBytes(8).toString('hex');
   serverCert.validity.notBefore = new Date(now.getTime() - 86400000);
   serverCert.validity.notAfter = new Date(now.getTime() + 3 * 365 * 86400000);
@@ -382,10 +431,8 @@ export function ensureLocalTlsCertificates(certsDir: string, lanIpsOverride?: st
   serverCert.sign(caPrivateKeyForge, forge.md.sha256.create());
 
   const serverCertPem = forge.pki.certificateToPem(serverCert);
-  const serverKeyPem = forge.pki.privateKeyToPem(serverKeys.privateKey);
 
   writeFileAtomic(serverCertPath, serverCertPem, 0o644);
-  writeFileAtomic(serverKeyPath, serverKeyPem, 0o600);
 
   const verified = validateAndParseTlsMaterial({
     caCertPath,
@@ -519,6 +566,17 @@ export class SecurityManager {
 
     const matched = device.find((d) => timingSafeEqualsHex(d.token_hash, tokenHash));
     if (!matched) {
+      const claimedDeviceHeader = String(req.headers['x-device-id'] || '').trim();
+      if (claimedDeviceHeader && claimedDeviceHeader !== 'desktop-web') {
+        this.db.recordSyncError({
+          deviceId: claimedDeviceHeader,
+          method: req.method,
+          path: req.originalUrl || req.path,
+          statusCode: 401,
+          errorCode: 'INVALID_TOKEN',
+          message: 'Device token is invalid or has been revoked on the desktop host.',
+        });
+      }
       res.status(401).json({
         error: {
           code: 'INVALID_TOKEN',
@@ -628,6 +686,8 @@ export class SecurityManager {
     certPinSha256: string;
     nextCertPinSha256: string | null;
     currentCursor: number;
+    initialSyncRequired: boolean;
+    recommendedSinceCursor: number;
     // Legacy web / test fields preserved for backward compatibility
     device_id: string;
     device_token: string;
@@ -663,6 +723,21 @@ export class SecurityManager {
         | undefined;
 
       if (!session) {
+        // Increment failed attempt counter on all active unconsumed sessions to prevent 6-digit brute force
+        db.prepare(
+          'UPDATE pairing_sessions SET attempts = attempts + 1 WHERE consumed_at IS NULL AND expires_at >= ?',
+        ).run(nowIso);
+        const locked = db
+          .prepare(
+            'SELECT COUNT(*) AS c FROM pairing_sessions WHERE consumed_at IS NULL AND expires_at >= ? AND attempts >= 5',
+          )
+          .get(nowIso) as { c: number };
+        if (locked.c > 0) {
+          throw Object.assign(new Error('Too many failed attempts. Generate a new pairing code on desktop.'), {
+            status: 429,
+            code: 'RATE_LIMITED',
+          });
+        }
         throw Object.assign(new Error('Pairing code is invalid. Generate a fresh code on desktop.'), {
           status: 401,
           code: 'VALIDATION_ERROR',
@@ -693,8 +768,10 @@ export class SecurityManager {
 
       db.prepare('UPDATE pairing_sessions SET consumed_at = ? WHERE code = ?').run(nowIso, cleanCode);
       db.prepare(
-        `INSERT OR REPLACE INTO paired_devices (id, device_name, platform, token_hash, token_prefix, paired_at, last_seen_at, last_cursor, revoked_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL)`,
+        `INSERT OR REPLACE INTO paired_devices (
+          id, device_name, platform, token_hash, token_prefix, paired_at, last_seen_at,
+          last_cursor, last_acked_cursor, last_sync_at, last_error, last_error_at, revoked_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, NULL, NULL, NULL, NULL)`,
       ).run(deviceId, deviceName, platformLabel, tokenHash, tokenPrefix, nowIso, nowIso);
 
       return this.db.getLatestCursor();
@@ -710,6 +787,8 @@ export class SecurityManager {
       certPinSha256: this.tlsMaterial.spkiSha256Pin,
       nextCertPinSha256: null,
       currentCursor: latestCursor,
+      initialSyncRequired: latestCursor > 0,
+      recommendedSinceCursor: 0,
       device_id: deviceId,
       device_token: rawToken,
       device_name: deviceName,
@@ -744,8 +823,25 @@ export class SecurityManager {
   }
 }
 
+function canonicalizeJson(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeJson);
+  }
+  if (value && typeof value === 'object') {
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const v = (value as Record<string, unknown>)[key];
+      if (v !== undefined) {
+        sorted[key] = canonicalizeJson(v);
+      }
+    }
+    return sorted;
+  }
+  return value;
+}
+
 export function hashRequestPayload(body: unknown): string {
-  return crypto.createHash('sha256').update(JSON.stringify(body ?? {})).digest('hex');
+  return crypto.createHash('sha256').update(JSON.stringify(canonicalizeJson(body ?? {}))).digest('hex');
 }
 
 /**

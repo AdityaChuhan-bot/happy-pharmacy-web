@@ -220,6 +220,7 @@ export class LedgerService {
           now,
         );
 
+      let openingEntryId: string | null = null;
       if (openingPaise !== 0) {
         const direction: LedgerDirection =
           input.account_type === 'CUSTOMER'
@@ -230,6 +231,7 @@ export class LedgerService {
               ? 'CR'
               : 'DR';
         const seqNo = this.nextLedgerSeq(conn);
+        openingEntryId = crypto.randomUUID();
         conn
           .prepare(
             `INSERT INTO ledger_entries (
@@ -239,7 +241,7 @@ export class LedgerService {
             ) VALUES (?, ?, ?, 'OPENING', ?, ?, ?, ?, NULL, 'OPENING', NULL, NULL, ?, 'Opening khata balance', ?, NULL, ?)`,
           )
           .run(
-            crypto.randomUUID(),
+            openingEntryId,
             seqNo,
             id,
             direction,
@@ -253,7 +255,13 @@ export class LedgerService {
       }
 
       const account = conn.prepare('SELECT * FROM accounts WHERE id = ?').get(id) as Account;
-      const cursor = this.db.appendChangeLog('ACCOUNT', id, 'INSERT', { account }, sourceDeviceId);
+      const cursor = this.db.appendChangeLog(
+        'ACCOUNT',
+        id,
+        'INSERT',
+        { account, ...(openingEntryId ? { opening_entry_id: openingEntryId } : {}) },
+        sourceDeviceId,
+      );
       return { account, cursor };
     });
 
@@ -617,6 +625,7 @@ export class LedgerService {
       provisional_number?: string | null;
       items: InvoiceItemInput[];
       paid_paise?: number;
+      mark_paid_in_full?: boolean;
       payment_mode?: PaymentMode;
       payment_reference?: string;
       notes?: string;
@@ -624,7 +633,9 @@ export class LedgerService {
     sourceDeviceId: string,
   ): { invoice: Invoice; account: Account; customer_created: boolean; cursor: number } {
     const calc = calculateInvoiceTotals(input.items, Boolean(input.is_interstate), true);
-    const paidPaise = Math.max(0, Math.round(Number(input.paid_paise || 0)));
+    const paidPaise = input.mark_paid_in_full
+      ? calc.grand_total_paise
+      : Math.max(0, Math.round(Number(input.paid_paise || 0)));
     if (paidPaise > calc.grand_total_paise) {
       throw makeError(400, 'OVERPAYMENT', 'Immediate payment cannot exceed the invoice grand total.');
     }
@@ -971,14 +982,15 @@ export class LedgerService {
         .run(runningBal, now, account.id);
 
       const updatedInv = this.hydrateInvoice(conn, inv.id)!;
+      const updatedAccount = conn.prepare('SELECT * FROM accounts WHERE id = ?').get(account.id) as Account;
       const cursor = this.db.appendChangeLog(
         'INVOICE',
         inv.id,
         'REVERSAL',
-        { invoice: updatedInv },
+        { invoice: updatedInv, account: updatedAccount },
         sourceDeviceId,
       );
-      return { invoice: updatedInv, cursor };
+      return { invoice: updatedInv, account: updatedAccount, cursor };
     });
 
     this.events.broadcast(
@@ -987,12 +999,13 @@ export class LedgerService {
         cursor: result.cursor,
         entity_type: 'INVOICE',
         entity_id: invoiceId,
+        account_id: result.account.id,
         operation: 'REVERSAL',
         source_device_id: sourceDeviceId,
       },
       result.cursor,
     );
-    return result;
+    return { invoice: result.invoice, cursor: result.cursor };
   }
 
   private hydrateInvoice(conn: KhataDatabase['raw'], invoiceId: string): Invoice | undefined {
